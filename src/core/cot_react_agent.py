@@ -54,6 +54,9 @@ except ImportError:
 
 logger = logging.getLogger(__name__)
 
+# Shared Redis session backend machinery (lazy client, key helpers, stats).
+from src.memory.redis_session_backend import BaseRedisSessionBackend  # noqa: E402
+
 
 # ==================== Prompt Templates ====================
 
@@ -279,6 +282,33 @@ class ReflectionMemory:
       - Usefulness score as a trust/relevance multiplier
 
     Fallback: keyword-only if embedding model unavailable.
+
+    Embedding cache strategy (lazy-load + incremental):
+      - The embedding model is loaded on first use (``_get_embedding_model`` is
+        class-level, lazy-init), and the cache ``_cache_embeddings`` is filled
+        lazily via ``retrieve()`` -> ``_build_embeddings()`` (one-time bulk
+        build, only when ``_embedding_built`` is False).
+      - After the first build, every new reflection added via ``add()`` is
+        encoded **incrementally** (only that single reflection is sent to the
+        model) and its vector is appended to ``_cache_embeddings`` at the new
+        tail index. We do **not** rebuild the full embedding matrix on every
+        add.
+      - ``add()`` no longer invalidates the cache; instead it preserves all
+        previously-encoded vectors and only extends the cache with one new
+        entry. This is the hot path for incremental learning.
+      - ``_invalidate_cache()`` is retained for "external bulk import" use
+        cases (e.g. ``_load`` from disk when we don't have per-row vectors
+        persisted yet, or an admin-level bulk replacement of the
+        ``reflections`` list). Calling ``add()`` internally does **not**
+        trigger invalidation.
+      - For explicit re-encoding (e.g. after a model swap or a schema change),
+        call ``force_rebuild_embeddings()`` (preferred) or
+        ``rebuild_all_embeddings()`` (alias kept for back-compat).
+      - All encoding paths are fault-tolerant: if the embedding model is
+        unavailable (``False`` sentinel) or ``encode`` returns ``None`` /
+        raises, the reflection itself is still appended, and the cache is
+        simply left without that index. The next ``_build_embeddings()``
+        call (lazy fallback in ``retrieve()``) will fill the gap.
     """
 
     _embedding_model = None
@@ -309,8 +339,64 @@ class ReflectionMemory:
                 cls._embedding_model = False  # sentinel — mark as unavailable
         return cls._embedding_model
 
+    @staticmethod
+    def _reflection_to_text(r: "Reflection") -> str:
+        """Compose the canonical text used for encoding a single reflection."""
+        return (
+            f"{r.bug_pattern} {r.lesson_learned} {r.root_cause} "
+            f"{' '.join(r.failed_strategies)}"
+        )
+
+    def _encode_one(self, reflection: "Reflection") -> Optional[List[float]]:
+        """
+        Incrementally encode a single reflection into a vector.
+
+        Fault-tolerant: returns ``None`` if the embedding model is unavailable
+        (``False`` sentinel), returns ``None`` if the underlying ``encode``
+        call returns ``None`` / an empty array, and swallows exceptions
+        (logged) so callers can still append the reflection itself.
+
+        Returns a plain Python list (so it's JSON-safe and pickle-safe), or
+        ``None`` when no vector could be produced.
+        """
+        model = self._get_embedding_model(self.embedding_model_name)
+        if not model:
+            return None
+        try:
+            vec = model.encode(
+                [self._reflection_to_text(reflection)],
+                show_progress_bar=False,
+                convert_to_numpy=True,
+            )
+        except Exception as e:  # pragma: no cover - defensive
+            logger.warning(
+                f"ReflectionMemory: incremental encode failed ({e!r}); "
+                f"reflection will be stored without a cached embedding."
+            )
+            return None
+        if vec is None:
+            return None
+        try:
+            arr = np.asarray(vec)
+            if arr.size == 0:
+                return None
+            return arr[0].tolist()
+        except Exception as e:  # pragma: no cover - defensive
+            logger.warning(
+                f"ReflectionMemory: failed to convert embedding to list ({e!r}); "
+                f"reflection will be stored without a cached embedding."
+            )
+            return None
+
     def _build_embeddings(self):
-        """Encode all stored reflections into vectors for fast retrieval."""
+        """Encode all stored reflections into vectors for fast retrieval.
+
+        This is the one-time, lazy bulk-load path used the first time
+        ``retrieve()`` is called (or after an explicit
+        ``force_rebuild_embeddings()``). Subsequent ``add()`` calls do **not**
+        trigger this method — they extend the cache incrementally via
+        ``_encode_one``.
+        """
         if self._embedding_built or not self.reflections:
             return
 
@@ -318,20 +404,57 @@ class ReflectionMemory:
         if not model:
             return
 
-        texts = [
-            f"{r.bug_pattern} {r.lesson_learned} {r.root_cause} "
-            f"{' '.join(r.failed_strategies)}"
-            for r in self.reflections
-        ]
+        texts = [self._reflection_to_text(r) for r in self.reflections]
         vecs = model.encode(texts, show_progress_bar=False, convert_to_numpy=True)
-        self._cache_embeddings = {i: vecs[i].tolist() for i in range(len(self.reflections))}
-        self._embedding_built = True
-        logger.info(f"Built embeddings for {len(self.reflections)} reflections.")
+        if vecs is None:
+            logger.warning(
+                "ReflectionMemory._build_embeddings: model.encode returned None; "
+                "cache left empty."
+            )
+            return
+        try:
+            arr = np.asarray(vecs)
+            self._cache_embeddings = {i: arr[i].tolist() for i in range(len(self.reflections))}
+            self._embedding_built = True
+            logger.info(f"Built embeddings for {len(self.reflections)} reflections.")
+        except Exception as e:  # pragma: no cover - defensive
+            logger.warning(
+                f"ReflectionMemory._build_embeddings: failed to materialize "
+                f"vectors ({e!r}); cache left empty."
+            )
 
     def _invalidate_cache(self):
-        """Must be called whenever reflections list changes."""
+        """Drop all cached embeddings and mark cache as unbuilt.
+
+        This is the "external bulk import" path — e.g. after loading
+        reflections from disk, or after a bulk admin replace of the
+        ``reflections`` list. The next ``retrieve()`` call will lazily
+        rebuild the cache via ``_build_embeddings()``.
+
+        ``add()`` does **not** call this method: it preserves prior cached
+        vectors and only extends the cache with one new entry per reflection.
+        """
         self._cache_embeddings.clear()
         self._embedding_built = False
+
+    def force_rebuild_embeddings(self):
+        """Explicitly invalidate and rebuild the entire embedding cache.
+
+        Use this after a model swap, a schema change, or whenever you want to
+        drop incremental cache state and re-encode every reflection from
+        scratch. Equivalent to calling ``_invalidate_cache()`` followed by
+        ``_build_embeddings()``.
+        """
+        self._invalidate_cache()
+        self._build_embeddings()
+
+    def rebuild_all_embeddings(self):
+        """Back-compat alias for :meth:`force_rebuild_embeddings`.
+
+        Older callers may still expect ``rebuild_all_embeddings()``; the
+        canonical name is ``force_rebuild_embeddings``.
+        """
+        self.force_rebuild_embeddings()
 
     def _load(self):
         if self.memory_path.exists():
@@ -352,6 +475,29 @@ class ReflectionMemory:
         logger.info(f"Saved {len(self.reflections)} reflections to {self.memory_path}")
 
     def add(self, reflection: Reflection):
+        """Append a reflection and incrementally extend the embedding cache.
+
+        Hot path: this is called every time the agent learns something new.
+        We previously did a full cache invalidation here, which forced a
+        O(N) re-encode on the next ``retrieve()``. The new strategy is:
+
+          1. Quality gate (dedup + is_high_quality) — unchanged.
+          2. Append the reflection to ``self.reflections``.
+          3. Encode **only this new reflection** (``_encode_one``) and place
+             its vector at the new tail index in ``_cache_embeddings``.
+          4. Save.
+
+        If the embedding model is unavailable / ``encode`` fails / returns
+        ``None``, we skip step (3) — the reflection is still appended and
+        saved. The next ``retrieve()`` will lazily rebuild the missing row
+        via ``_build_embeddings()`` only if the cache is otherwise empty
+        (``_embedding_built`` is False). This preserves prior behavior when
+        semantic retrieval is disabled.
+
+        We do **not** call ``_invalidate_cache()`` here: it would discard
+        the work already done by prior ``add()`` calls and force a full
+        re-encode on the next retrieval.
+        """
         # Deduplicate by hash
         if reflection.buggy_code_hash in {r.buggy_code_hash for r in self.reflections}:
             logger.info(f"Reflection for bug {reflection.buggy_code_hash} already exists, skipping.")
@@ -365,7 +511,22 @@ class ReflectionMemory:
             return
 
         self.reflections.append(reflection)
-        self._invalidate_cache()  # embeddings changed
+
+        # Incremental embedding: only encode the freshly-appended reflection.
+        # Fault-tolerant: if the model is unavailable or encode fails, we
+        # simply leave this row out of the cache and fall back to lazy
+        # rebuild on the next retrieve().
+        new_idx = len(self.reflections) - 1
+        vec = self._encode_one(reflection)
+        if vec is not None:
+            self._cache_embeddings[new_idx] = vec
+            # If the cache had previously been marked as built (or never
+            # built but partially populated), keep that flag consistent —
+            # adding one row doesn't invalidate prior work. Only flip
+            # _embedding_built if we now have full coverage.
+            if len(self._cache_embeddings) >= len(self.reflections) and self._cache_embeddings:
+                self._embedding_built = True
+
         self.save()
 
     def retrieve(self, bug_description: str, buggy_code: str,
@@ -381,7 +542,11 @@ class ReflectionMemory:
         if not self.reflections:
             return []
 
-        self._build_embeddings()
+        # Lazy-load fallback: only do a one-time bulk build if the cache
+        # has never been populated. Subsequent calls reuse the
+        # incrementally-extended cache populated by add().
+        if not self._embedding_built:
+            self._build_embeddings()
 
         query = bug_description + "\n" + buggy_code
         query_tokens = set(self._extract_keywords(query))
@@ -391,12 +556,29 @@ class ReflectionMemory:
 
         model = self._get_embedding_model(self.embedding_model_name)
 
+        # Encode the query vector exactly once per retrieve() call. Previously
+        # this was re-encoded inside the per-reflection loop, which made the
+        # number of encode() invocations scale with N. With the lazy +
+        # incremental embedding strategy, the only reflection-side encode
+        # calls happen inside add() and the one-time _build_embeddings().
+        query_vec: Optional[np.ndarray] = None
+        if model and self._cache_embeddings:
+            try:
+                qv = model.encode([query], convert_to_numpy=True)
+                if qv is not None and len(qv) > 0:
+                    query_vec = np.asarray(qv[0])
+            except Exception as e:  # pragma: no cover - defensive
+                logger.warning(
+                    f"ReflectionMemory.retrieve: query encode failed ({e!r}); "
+                    f"falling back to keyword-only scoring."
+                )
+                query_vec = None
+
         for idx, ref in enumerate(self.reflections):
             total_score = 0.0
 
             # ---- Semantic score (weight: 0.55) ----
-            if model and idx in self._cache_embeddings:
-                query_vec = model.encode([query], convert_to_numpy=True)[0]
+            if model and query_vec is not None and idx in self._cache_embeddings:
                 ref_vec = np.array(self._cache_embeddings[idx])
                 semantic_score = float(np.dot(query_vec, ref_vec) /
                                       (np.linalg.norm(query_vec) * np.linalg.norm(ref_vec) + 1e-8))
@@ -1518,7 +1700,7 @@ def _get_redis_client(redis_url: str):
         return None, str(e)
 
 
-class RedisSessionStore:
+class RedisSessionStore(BaseRedisSessionBackend):
     """
     Drop-in Redis-backed replacement for SessionStore.
 
@@ -1539,18 +1721,24 @@ class RedisSessionStore:
                                                 namespace="default")
     """
 
-    # TTL: 7 days so abandoned sessions don't clutter Redis
-    DEFAULT_TTL_SECONDS = 7 * 24 * 3600
+    # DEFAULT_TTL_SECONDS inherited from BaseRedisSessionBackend (7 days).
 
     def __init__(
         self,
         redis_url: str,
         namespace: str = "default",
         fallback_sessions_dir: str = "./runs/sessions",
-        ttl_seconds: int = DEFAULT_TTL_SECONDS,
+        ttl_seconds: int = BaseRedisSessionBackend.DEFAULT_TTL_SECONDS,
     ):
-        self.namespace = namespace
-        self.ttl_seconds = ttl_seconds
+        # Initialise the shared base machinery (lazy client, stats, etc.).
+        # The subclass still makes its own eager connect / fallback decision
+        # below so the existing public behaviour is preserved.
+        super().__init__(
+            redis_url=redis_url,
+            namespace=namespace,
+            ttl_seconds=ttl_seconds,
+            fallback_dir=fallback_sessions_dir,
+        )
         self._redis_url = redis_url
 
         client, err = _get_redis_client(redis_url)

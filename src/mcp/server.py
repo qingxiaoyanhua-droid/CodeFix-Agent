@@ -1,0 +1,304 @@
+"""
+MCP Server
+==========
+将 CodeFix-Agent 的文件系统操作和 Git 操作封装为 MCP 工具。
+支持直接被 Cursor AI 或其他 MCP Client 调用。
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+from typing import Any, Dict, List, Optional
+
+from .tools.filesystem import (
+    read_file,
+    list_directory,
+    search_in_file,
+    get_code_structure,
+    get_file_info,
+)
+from .tools.git import (
+    is_git_repo,
+    get_file_history,
+    get_blame,
+    get_diff,
+    get_current_branch,
+    get_status,
+    get_last_commit_for_lines,
+)
+
+logger = logging.getLogger(__name__)
+
+
+# ==================== 工具注册表 ====================
+
+def get_tool_schemas() -> List[Dict[str, Any]]:
+    """返回所有 MCP 工具的 schema，供 MCP Client 发现工具用。"""
+    return [
+        # --- Filesystem Tools ---
+        {
+            "name": "read_file",
+            "description": "读取文件内容。适用于分析源码、查看配置、读取测试用例。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "文件绝对路径"
+                    },
+                    "encoding": {
+                        "type": "string",
+                        "default": "utf-8",
+                        "description": "文件编码"
+                    },
+                    "max_lines": {
+                        "type": "integer",
+                        "default": 5000,
+                        "description": "最大读取行数"
+                    }
+                },
+                "required": ["path"]
+            }
+        },
+        {
+            "name": "list_directory",
+            "description": "列出目录内容。可用于探索项目结构、查找源码文件。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "目录路径"},
+                    "include_files": {"type": "boolean", "default": True},
+                    "include_dirs": {"type": "boolean", "default": True},
+                    "max_items": {"type": "integer", "default": 100},
+                    "extensions_filter": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "仅返回特定扩展名，如 ['.py', '.js']"
+                    }
+                },
+                "required": ["path"]
+            }
+        },
+        {
+            "name": "search_in_file",
+            "description": "在文件中搜索匹配的代码行。支持正则表达式。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "文件路径"},
+                    "pattern": {"type": "string", "description": "搜索模式"},
+                    "case_sensitive": {"type": "boolean", "default": False},
+                    "regex": {"type": "boolean", "default": True},
+                    "context_lines": {"type": "integer", "default": 2}
+                },
+                "required": ["path", "pattern"]
+            }
+        },
+        {
+            "name": "get_code_structure",
+            "description": "提取代码结构：函数列表、类定义列表。用于理解代码组织。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "文件路径"},
+                    "language": {
+                        "type": "string",
+                        "default": "python",
+                        "enum": ["python", "javascript", "typescript"]
+                    }
+                },
+                "required": ["path"]
+            }
+        },
+        {
+            "name": "get_file_info",
+            "description": "获取文件元信息：大小、修改时间、扩展名。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "文件路径"}
+                },
+                "required": ["path"]
+            }
+        },
+        # --- Git Tools ---
+        {
+            "name": "is_git_repo",
+            "description": "检查路径是否在 Git 仓库中。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "任意路径"}
+                },
+                "required": ["path"]
+            }
+        },
+        {
+            "name": "get_file_history",
+            "description": "获取文件的提交历史。最近的修改者、修改时间、提交信息。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "file_path": {"type": "string", "description": "文件路径"},
+                    "max_count": {"type": "integer", "default": 20},
+                    "format": {"type": "string", "default": "oneline"}
+                },
+                "required": ["file_path"]
+            }
+        },
+        {
+            "name": "get_blame",
+            "description": "获取文件的 blame 信息。每行代码的作者、最后修改时间、提交信息。用于理解'这段代码是谁写的、为什么这样写'。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "file_path": {"type": "string", "description": "文件路径"},
+                    "start_line": {"type": "integer", "description": "起始行号（1-indexed）"},
+                    "end_line": {"type": "integer", "description": "结束行号"}
+                },
+                "required": ["file_path"]
+            }
+        },
+        {
+            "name": "get_diff",
+            "description": "获取文件或仓库的 diff。查看当前修改或指定版本的变更。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "文件或目录路径"},
+                    "commit": {"type": "string", "description": "指定 commit hash，不指定则显示工作区 diff"},
+                    "staged": {"type": "boolean", "default": False, "description": "显示已暂存的 diff"}
+                }
+            },
+            "required": ["path"]
+        },
+        {
+            "name": "get_current_branch",
+            "description": "获取当前分支名。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "repo_path": {"type": "string", "description": "仓库路径"}
+                },
+                "required": ["repo_path"]
+            }
+        },
+        {
+            "name": "get_status",
+            "description": "获取仓库当前状态。有哪些文件被修改/新增/删除。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "repo_path": {"type": "string", "description": "仓库路径"}
+                },
+                "required": ["repo_path"]
+            }
+        },
+        {
+            "name": "get_last_commit_for_lines",
+            "description": "获取指定行号的最后一次修改信息。用于辅助 bug 定位：这段代码上一次被谁修改、为什么。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "file_path": {"type": "string", "description": "文件路径"},
+                    "line_numbers": {
+                        "type": "array",
+                        "items": {"type": "integer"},
+                        "description": "行号列表（1-indexed）"
+                    }
+                },
+                "required": ["file_path", "line_numbers"]
+            }
+        },
+    ]
+
+
+# ==================== 工具调用入口 ====================
+
+TOOL_MAP = {
+    # Filesystem
+    "read_file": read_file,
+    "list_directory": list_directory,
+    "search_in_file": search_in_file,
+    "get_code_structure": get_code_structure,
+    "get_file_info": get_file_info,
+    # Git
+    "is_git_repo": is_git_repo,
+    "get_file_history": get_file_history,
+    "get_blame": get_blame,
+    "get_diff": get_diff,
+    "get_current_branch": get_current_branch,
+    "get_status": get_status,
+    "get_last_commit_for_lines": get_last_commit_for_lines,
+}
+
+
+def call_tool(name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    MCP Server 的核心调用入口。
+
+    Args:
+        name: 工具名
+        arguments: 工具参数
+
+    Returns:
+        MCP 格式的调用结果
+    """
+    if name not in TOOL_MAP:
+        return {
+            "success": False,
+            "error": f"Unknown tool: {name}. Available tools: {list(TOOL_MAP.keys())}"
+        }
+
+    try:
+        result = TOOL_MAP[name](**arguments)
+        return result
+    except TypeError as e:
+        return {
+            "success": False,
+            "error": f"Invalid arguments for {name}: {str(e)}"
+        }
+    except Exception as e:
+        logger.exception(f"Error calling tool {name}")
+        return {
+            "success": False,
+            "error": f"Tool error: {str(e)}"
+        }
+
+
+# ==================== MCP Server 入口（兼容 MCP SDK） ====================
+
+try:
+    from mcp.server import Server
+    from mcp.types import Tool, CallToolResult
+
+    # 全局 MCP Server 实例（供 main.py 使用）
+    mcp_server = Server("codefix-agent")
+
+    @mcp_server.list_tools()
+    async def list_mcp_tools() -> list[Tool]:
+        """MCP SDK 工具发现接口"""
+        schemas = get_tool_schemas()
+        return [
+            Tool(
+                name=s["name"],
+                description=s["description"],
+                inputSchema=s["inputSchema"]
+            )
+            for s in schemas
+        ]
+
+    @mcp_server.call_tool()
+    async def mcp_call_tool(name: str, arguments: dict) -> CallToolResult:
+        """MCP SDK 工具调用接口"""
+        result = call_tool(name, arguments)
+        return CallToolResult(
+            content=[{"type": "text", "text": json.dumps(result, ensure_ascii=False, indent=2)}]
+        )
+
+    MCP_SDK_AVAILABLE = True
+
+except ImportError:
+    MCP_SDK_AVAILABLE = False
+    logger.warning("MCP SDK not installed. Run: pip install mcp to enable MCP Server mode.")

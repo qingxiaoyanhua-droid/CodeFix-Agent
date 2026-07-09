@@ -1,0 +1,167 @@
+# Docker Compose for CodeFix-Agent + Prometheus + Grafana
+# ======================================================
+#
+# Usage:
+#   # Start only Prometheus (recommended for quick start)
+#   docker-compose up -d prometheus
+#
+#   # Start Prometheus + Grafana (full observability stack)
+#   docker-compose up -d prometheus grafana
+#
+#   # Start everything including the API server
+#   docker-compose --profile app up -d
+#
+#   # Stop all
+#   docker-compose down
+#
+# Prerequisites:
+#   - Docker & Docker Compose installed
+#   - Build the API server image first:  docker build -t codefix-agent .
+#     (or update the image name below to match your setup)
+#   - Start Ollama on the host:           ollama serve
+
+version: "3.9"
+
+networks:
+  observability:
+    driver: bridge
+    name: codefix-net
+
+volumes:
+  prometheus_data:
+    name: codefix-prometheus-data
+  grafana_data:
+    name: codefix-grafana-data
+
+services:
+  # ==================== Prometheus ====================
+  prometheus:
+    image: prom/prometheus:v2.53.0
+    container_name: codefix-prometheus
+    restart: unless-stopped
+    ports:
+      - "9090:9090"           # Prometheus Web UI
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+      - '--storage.tsdb.retention.time=15d'
+      - '--storage.tsdb.retention.size=5GB'
+      - '--web.console.libraries=/etc/prometheus/console_libraries'
+      - '--web.console.templates=/etc/prometheus/consoles'
+      - '--web.enable-lifecycle'   # Allow hot-reload via POST to /-/reload
+    networks:
+      - observability
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:9090/-/healthy"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+    labels:
+      app: prometheus
+      role: metrics
+
+  # ==================== Grafana (optional) ====================
+  grafana:
+    image: grafana/grafana:11.2.0
+    container_name: codefix-grafana
+    restart: unless-stopped
+    ports:
+      - "3030:3000"          # Grafana Web UI (port 3030 to avoid conflict)
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+    environment:
+      # Default admin credentials — CHANGE IN PRODUCTION
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: codefix123
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_SERVER_ROOT_URL: "http://localhost:3030"
+      GF_FEATURE_TOGGLES_ENABLE: publicDashboards
+    networks:
+      - observability
+    depends_on:
+      prometheus:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:3000/api/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 20s
+    labels:
+      app: grafana
+      role: visualization
+
+  # ==================== Alertmanager (optional) ====================
+  # Uncomment to enable alerting:
+  # alertmanager:
+  #   image: prom/alertmanager:v0.27.0
+  #   container_name: codefix-alertmanager
+  #   restart: unless-stopped
+  #   ports:
+  #     - "9093:9093"
+  #   volumes:
+  #     - ./alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+  #   command:
+  #     - '--config.file=/etc/alertmanager/alertmanager.yml'
+  #     - '--storage.path=/alertmanager'
+  #   networks:
+  #     - observability
+
+  # ==================== CodeFix-Agent API Server (optional) ====================
+  # Uncomment and build the image first:
+  #   docker build -t codefix-agent .
+  # Then run with:  docker-compose --profile app up -d
+  #
+  # codefix-agent:
+  #   image: codefix-agent:latest
+  #   container_name: codefix-agent
+  #   restart: unless-stopped
+  #   profiles:
+  #     - app
+  #   ports:
+  #     - "8000:8000"
+  #   environment:
+  #     # Observability
+  #     OTEL_ENABLED: "true"
+  #     OTEL_EXPORTER: "otlp"
+  #     OTEL_EXPORTER_PROTOCOL: "http"
+  #     OTEL_EXPORTER_ENDPOINT: "http://otel-collector:4318"
+  #     OTEL_SERVICE_NAME: "codefix-agent"
+  #     PROMETHEUS_ENABLED: "true"
+  #     # Server
+  #     SERVER_MODE: "local"
+  #     OLLAMA_BASE_URL: "http://host.docker.internal:11434"
+  #     OLLAMA_MODEL: "qwen2.5-coder:1.5b"
+  #     DISABLE_AUTH: "false"
+  #   volumes:
+  #     - ./runs:/app/runs
+  #     - ./logs:/app/logs
+  #   networks:
+  #     - observability
+  #   depends_on:
+  #     prometheus:
+  #       condition: service_healthy
+
+  # ==================== OTEL Collector (optional, for production) ====================
+  # A lightweight OTel Collector to receive OTLP traces and forward to Jaeger/Prometheus.
+  # Uncomment to enable, and update OTEL_EXPORTER_ENDPOINT in codefix-agent.
+  #
+  # otel-collector:
+  #   image: otel/opentelemetry-collector-contrib:0.103.0
+  #   container_name: codefix-otel-collector
+  #   restart: unless-stopped
+  #   ports:
+  #     - "4317:4317"   # OTLP gRPC receiver
+  #     - "4318:4318"   # OTLP HTTP receiver
+  #     - "8888:8888"   # Prometheus metrics from collector itself
+  #     - "8889:8889"   # Prometheus exporter metrics
+  #   volumes:
+  #     - ./otel-collector/config.yml:/etc/otelcol-contrib/config.yaml:ro
+  #   networks:
+  #     - observability

@@ -1,0 +1,90 @@
+# A/B Experiment: Memory Recall Strategy
+# ========================================
+# 测试不同记忆召回策略对修复成功率的影响
+# 参考 MemoryAgent 的 L2/L3/E-pool/RAG 四层记忆架构
+
+experiment_id: memory_recall
+name: 记忆召回策略对比
+description: |
+  测试不同记忆召回组合对 pass@1、迭代次数、token 消耗的影响。
+  - L2 only：只用失败教训（轻量，token 少）
+  - L2 + RAG：失败教训 + RAG 知识库检索（对照基准）
+  - L2 + RAG + E-pool：完整四层召回（实验组）
+
+status: running
+
+traffic_split_mode: hash
+traffic_ratio: 1.0
+
+start_time: null
+end_time: null
+
+tags:
+  - memory
+  - rag
+  - recall
+
+min_sample_size: 35
+
+metrics_to_track:
+  - pass_at_1
+  - latency_ms
+  - tokens
+  - total_rounds
+  - memory_hit_rate_l2
+  - memory_hit_rate_rag
+
+variants:
+  - variant_id: l2_only
+    description: 只用 L2 失败教训（轻量版）
+    traffic_ratio: 0.33
+    is_control: false
+    memory_strategy: l2_only
+    params:
+      enable_l1: false
+      enable_l2: true
+      enable_l3: false
+      enable_e_pool: false
+      enable_x_pool: false
+      enable_rag: false
+      l2_top_k: 2
+    prompt_suffix: ""
+    prompt_prefix: ""
+
+  - variant_id: l2_plus_rag
+    description: L2 失败教训 + RAG 检索（对照基准）
+    traffic_ratio: 0.34
+    is_control: true
+    memory_strategy: l2_plus_rag
+    params:
+      enable_l1: false
+      enable_l2: true
+      enable_l3: false
+      enable_e_pool: false
+      enable_x_pool: false
+      enable_rag: true
+      l2_top_k: 2
+      rag_top_k: 3
+      rag_use_rerank: true
+    prompt_suffix: ""
+    prompt_prefix: ""
+
+  - variant_id: full_recall
+    description: 完整四层召回：L2 + L3 + E-pool + RAG
+    traffic_ratio: 0.33
+    is_control: false
+    memory_strategy: full_recall
+    params:
+      enable_l1: false
+      enable_l2: true
+      enable_l3: true
+      enable_e_pool: true
+      enable_x_pool: false
+      enable_rag: true
+      l2_top_k: 2
+      l3_top_k: 2
+      e_pool_top_k: 2
+      rag_top_k: 3
+      rag_use_rerank: true
+    prompt_suffix: ""
+    prompt_prefix: ""

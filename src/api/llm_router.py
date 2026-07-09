@@ -30,6 +30,24 @@ from typing import Callable, Optional, Any, Dict, List, Tuple
 from enum import Enum
 from collections import defaultdict
 
+try:
+    from .token_estimator import (
+        TokenEstimator,
+        TokenEstimate,
+        Decision,
+    )
+except Exception:  # pragma: no cover - 允许作为独立脚本导入
+    try:
+        from src.api.token_estimator import (  # type: ignore
+            TokenEstimator,
+            TokenEstimate,
+            Decision,
+        )
+    except Exception:
+        TokenEstimator = None  # type: ignore
+        TokenEstimate = None  # type: ignore
+        Decision = None  # type: ignore
+
 logger = logging.getLogger("llm_router")
 
 # ==================== Exceptions ====================
@@ -56,6 +74,23 @@ class RetryableError(Exception):
         self.message = message
         self.is_retryable = is_retryable
         super().__init__(message)
+
+
+class TokenBudgetExceededError(Exception):
+    """调用被 Token 预算检查拒绝时抛出。"""
+
+    def __init__(self, model: str, estimate: Any, decision: Any):
+        self.model = model
+        self.estimate = estimate
+        self.decision = decision
+        usage = getattr(estimate, "usage_percent", 0.0)
+        total = getattr(estimate, "total_tokens", 0)
+        max_ctx = getattr(estimate, "max_context", 0)
+        reason = getattr(decision, "reason", "Token budget exceeded")
+        super().__init__(
+            f"Token budget exceeded for model '{model}': "
+            f"usage={usage:.2%}, total={total}, max_context={max_ctx}. {reason}"
+        )
 
 
 # ==================== Circuit Breaker State ====================
@@ -200,6 +235,10 @@ class TokenUsage:
     completion_tokens: int = 0
     total_tokens: int = 0
     total_cost: float = 0.0
+    # 最近一次预算决策（"proceed" / "compress" / "reject" / ""）
+    last_budget_action: str = ""
+    last_budget_reason: str = ""
+    last_budget_usage_percent: float = 0.0
 
 
 # ==================== LLM Router ====================
@@ -244,6 +283,9 @@ class LLMRouter:
             "service unavailable", "503", "502", "429", "500", "502",
         }
 
+        # 可选的 Token 预算预估器；通过 set_estimator() 注入
+        self._estimator: Any = None
+
     def register_model(
         self,
         name: str,
@@ -285,6 +327,151 @@ class LLMRouter:
             self._chains.append(list(chain))
             if not self._default_chain:
                 self._default_chain = list(chain)
+
+    def set_estimator(self, estimator: Any) -> None:
+        """注入 Token 预估器（`TokenEstimator` 实例）。
+
+        注入后，每次 `_call_single_with_retry` / `_acall_single_with_retry` 调用前
+        会先做一次 `check_budget`：
+            - `proceed`：照常调用；
+            - `compress`：WARNING 日志提醒上层做摘要压缩，但不阻断调用；
+            - `reject`：直接抛 `TokenBudgetExceededError`。
+        """
+        with self._lock:
+            self._estimator = estimator
+
+    def _get_estimator(self) -> Any:
+        return getattr(self, "_estimator", None)
+
+    def _build_messages_for_estimate(
+        self,
+        model: str,
+        prompt: str,
+        system_prompt: str,
+    ) -> List[Dict[str, Any]]:
+        """把 `(prompt, system_prompt)` 包成 OpenAI 风格 messages 列表。
+
+        仅用于预估算；call_fn 本身仍然按原签名 `(prompt, system_prompt, ...)` 调用。
+        """
+        messages: List[Dict[str, Any]] = []
+        if system_prompt:
+            messages.append({"role": "system", "content": system_prompt})
+        if prompt:
+            messages.append({"role": "user", "content": prompt})
+        return messages
+
+    def _precheck_budget(
+        self,
+        model: str,
+        prompt: str,
+        system_prompt: str,
+    ) -> Tuple[Any, Any]:
+        """调用 estimator 做预算检查。
+
+        返回 `(estimate, decision)`。当 estimator 不可用或不可用 model 名时，
+        返回 `(None, None)`，调用方按无检查处理。
+        """
+        estimator = self._get_estimator()
+        if estimator is None or TokenEstimator is None:
+            return None, None
+        try:
+            messages = self._build_messages_for_estimate(model, prompt, system_prompt)
+            tools = self._get_model_tools(model)
+            estimate = estimator.estimate(
+                model=model,
+                messages=messages,
+                tools=tools,
+                system_prompt="",  # 已包含在 messages 中
+            )
+            decision = estimator.check_budget(estimate)
+        except Exception as exc:
+            logger.debug(
+                "[LLMRouter] 预算预估异常 model=%s: %s，按无检查处理",
+                model,
+                exc,
+            )
+            return None, None
+
+        # 写入最近一次的预算决策，便于 get_token_usage 查询
+        with self._lock:
+            usage = self._token_usage[model]
+            usage.last_budget_action = decision.action
+            usage.last_budget_reason = decision.reason
+            usage.last_budget_usage_percent = estimate.usage_percent
+
+        return estimate, decision
+
+    def _get_model_tools(self, model: str) -> Optional[List[Dict[str, Any]]]:
+        """获取当前 model 关联的 tool schema 列表。
+
+        默认未注册时返回 None。子类或上层可扩展：把工具 schema 缓存到 ModelInfo 上。
+        """
+        info = self._models.get(model)
+        if info is None:
+            return None
+        return getattr(info, "tools", None)
+
+    def _estimate_prompt_tokens(
+        self,
+        model: str,
+        prompt: str,
+        system_prompt: str,
+    ) -> Tuple[int, bool]:
+        """优先用 estimator 精确计数；不可用时回退到 `len//4`。
+
+        返回 `(prompt_tokens, used_estimator)`。
+        """
+        estimator = self._get_estimator()
+        if estimator is not None and TokenEstimator is not None:
+            try:
+                messages = self._build_messages_for_estimate(model, prompt, system_prompt)
+                est = estimator.estimate(
+                    model=model,
+                    messages=messages,
+                    tools=self._get_model_tools(model),
+                    system_prompt="",
+                )
+                return est.prompt_tokens, True
+            except Exception as exc:
+                logger.debug(
+                    "[LLMRouter] prompt token 精确估算失败 model=%s: %s，回退粗估",
+                    model,
+                    exc,
+                )
+        return self._estimate_tokens(prompt + system_prompt), False
+
+    def _estimate_completion_tokens(
+        self,
+        model: str,
+        completion: str,
+    ) -> Tuple[int, bool]:
+        estimator = self._get_estimator()
+        if estimator is not None and TokenEstimator is not None:
+            try:
+                return estimator.count_text(completion, model), True
+            except Exception as exc:
+                logger.debug(
+                    "[LLMRouter] completion token 精确估算失败 model=%s: %s，回退粗估",
+                    model,
+                    exc,
+                )
+        return self._estimate_tokens(completion), False
+
+    def _handle_budget_decision(self, model: str, decision: Any) -> None:
+        """根据预算决策决定是否抛异常。
+
+        `reject` → 抛 TokenBudgetExceededError；`compress` → WARNING 日志；proceed → 静默。
+        """
+        if decision is None:
+            return
+        if decision.action == "reject":
+            raise TokenBudgetExceededError(model, decision.estimate, decision)
+        if decision.action == "compress":
+            logger.warning(
+                "[LLMRouter] Token 预算紧张 model=%s: %s（不阻断调用）",
+                model,
+                decision.reason,
+            )
 
     def _get_breaker(self, model: str) -> CircuitBreaker:
         return self._breakers.get(model)
@@ -416,7 +603,13 @@ class LLMRouter:
         if not can_exec:
             raise CircuitOpenError(model, retry_after)
 
-        prompt_tokens = self._estimate_tokens(prompt + system_prompt)
+        # 预算预估：在重试循环前做一次 decision（reject 时直接抛）
+        estimate, decision = self._precheck_budget(model, prompt, system_prompt)
+        self._handle_budget_decision(model, decision)
+
+        prompt_tokens, _used_est = self._estimate_prompt_tokens(
+            model, prompt, system_prompt
+        )
 
         for attempt in range(self.backoff.max_retries):
             try:
@@ -424,7 +617,7 @@ class LLMRouter:
                 if breaker:
                     breaker.record_success()
 
-                completion_tokens = self._estimate_tokens(result)
+                completion_tokens, _ = self._estimate_completion_tokens(model, result)
                 self._record_usage(model, prompt_tokens, completion_tokens)
                 return result
 
@@ -506,7 +699,13 @@ class LLMRouter:
         if not can_exec:
             raise CircuitOpenError(model, retry_after)
 
-        prompt_tokens = self._estimate_tokens(prompt + system_prompt)
+        # 预算预估：在重试循环前做一次 decision（reject 时直接抛）
+        estimate, decision = self._precheck_budget(model, prompt, system_prompt)
+        self._handle_budget_decision(model, decision)
+
+        prompt_tokens, _used_est = self._estimate_prompt_tokens(
+            model, prompt, system_prompt
+        )
 
         for attempt in range(self.backoff.max_retries):
             try:
@@ -514,7 +713,7 @@ class LLMRouter:
                 if breaker:
                     breaker.record_success()
 
-                completion_tokens = self._estimate_tokens(result)
+                completion_tokens, _ = self._estimate_completion_tokens(model, result)
                 self._record_usage(model, prompt_tokens, completion_tokens)
                 return result
 
@@ -549,6 +748,9 @@ class LLMRouter:
                     "completion_tokens": u.completion_tokens,
                     "total_tokens": u.total_tokens,
                     "total_cost_usd": round(u.total_cost, 6),
+                    "last_budget_action": u.last_budget_action,
+                    "last_budget_reason": u.last_budget_reason,
+                    "last_budget_usage_percent": round(u.last_budget_usage_percent, 4),
                 }
             return {
                 name: {
@@ -556,6 +758,9 @@ class LLMRouter:
                     "completion_tokens": u.completion_tokens,
                     "total_tokens": u.total_tokens,
                     "total_cost_usd": round(u.total_cost, 6),
+                    "last_budget_action": u.last_budget_action,
+                    "last_budget_reason": u.last_budget_reason,
+                    "last_budget_usage_percent": round(u.last_budget_usage_percent, 4),
                 }
                 for name, u in self._token_usage.items()
             }

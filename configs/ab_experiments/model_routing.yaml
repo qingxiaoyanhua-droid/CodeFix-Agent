@@ -1,0 +1,73 @@
+# A/B Experiment: Model Routing Strategy
+# =========================================
+# 测试大小模型协同路由策略的效果差异
+# 参考 Multi-Agent Orchestrator 的小大模型协同设计
+
+experiment_id: model_routing
+name: 模型路由策略对比
+description: |
+  测试不同模型路由策略对 pass@1、延迟、token 消耗的影响。
+  - 保守路由：先用小模型，失败才升级到大模型（baseline，参考 CodeFixer）
+  - 激进路由：根据 bug 类型复杂度预估，复杂 bug 直接用大模型首轮
+
+# 实验状态
+status: running
+
+# 流量分割
+traffic_split_mode: hash
+traffic_ratio: 1.0
+
+start_time: null
+end_time: null
+
+tags:
+  - model
+  - routing
+  - cost
+
+min_sample_size: 30
+
+metrics_to_track:
+  - pass_at_1
+  - latency_ms
+  - tokens
+  - small_model_calls
+  - large_model_calls
+  - large_model_takeover
+
+variants:
+  - variant_id: conservative_routing
+    description: 保守路由：小模型首轮 → 失败升级（基线）
+    traffic_ratio: 0.5
+    is_control: true
+    model_strategy: conservative
+    params:
+      # 在线路由策略（OnlineRouter）
+      escalation_threshold: 0.3      # 只有低置信度才升级
+      small_model_max_rounds: 3
+      large_model_takeover_after: 3
+      prefer_small: true
+    prompt_suffix: ""
+    prompt_prefix: ""
+
+  - variant_id: aggressive_routing
+    description: 激进路由：复杂 bug 直接大模型首轮
+    traffic_ratio: 0.5
+    is_control: false
+    model_strategy: aggressive
+    params:
+      # 复杂度阈值
+      escalation_threshold: 0.6
+      small_model_max_rounds: 1
+      large_model_takeover_after: 1
+      # 复杂 bug 判定
+      complex_bug_keywords:
+        - recursion
+        - dynamic_programming
+        - tree
+        - graph
+        - concurrency
+        - race_condition
+      prefer_small: false
+    prompt_suffix: ""
+    prompt_prefix: ""

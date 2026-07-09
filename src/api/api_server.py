@@ -51,6 +51,23 @@ sys.path.insert(0, str(Path(__file__).parent))
 from config import CFG
 from session_manager import SessionManager
 
+# ---- Observability imports ----
+from observability.otel_tracer import (
+    OTELTracer,
+    OTelConfig,
+    SpanAttrs,
+    get_otel_tracer,
+    init_otel_tracer,
+    shutdown_otel_tracer,
+)
+from observability.prometheus_metrics import (
+    PrometheusMetrics,
+    PrometheusConfig,
+    get_prometheus_metrics,
+    init_prometheus_metrics,
+    sync_session_metrics,
+)
+
 from fastapi import FastAPI, HTTPException, BackgroundTasks, Query, Depends, Header, Request
 from fastapi.responses import StreamingResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
@@ -709,6 +726,14 @@ class ServerModel:
 
 # ==================== Shared Application State ====================
 
+from src.api.namespace_cache import (  # noqa: E402  (after sys.path bootstrap)
+    _LRUNTLDict,
+    _EvictionTrackingTTLCache,
+    _cachetools_available,
+    build_namespace_cache as _build_namespace_cache,
+)
+
+
 class AppState:
     """Global singleton shared across requests."""
 
@@ -729,7 +754,19 @@ class AppState:
 
         # Per-namespace memory components cache.
         # Key: namespace string, Value: dict with reflection_memory, skill_manager, session_store
-        self._namespace_memories: Dict[str, Dict] = {}
+        # Uses a LRU+TTL cache (cachetools.TTLCache if available, else _LRUNTLDict)
+        # bounded by CFG.memory.namespace_cache_max_size / namespace_cache_ttl_seconds.
+        self._namespace_cache_evictions: int = 0
+
+        def _on_evict(_n: int) -> None:
+            # Best-effort accounting for Prometheus later.
+            self._namespace_cache_evictions += _n
+
+        self._namespace_memories = _build_namespace_cache(
+            max_size=CFG.memory.namespace_cache_max_size,
+            ttl_seconds=CFG.memory.namespace_cache_ttl_seconds,
+            on_evict=_on_evict,
+        )
         self._embedding_model_name: str = "all-MiniLM-L6-v2"
 
     def _get_or_create_memory_for_namespace(
@@ -962,19 +999,77 @@ def _execute_inline(code: str, test_cases: List[TestCase]) -> tuple[bool, str]:
     return True, ""
 
 
+# ==================== Observability Globals ====================
+
+# OTEL tracer (lazily initialized in lifespan, also accessible via get_otel_tracer())
+_otel_tracer: Optional["OTELTracer"] = None
+# Prometheus metrics (lazily initialized in lifespan, also accessible via get_prometheus_metrics())
+_prometheus_metrics: Optional["PrometheusMetrics"] = None
+
+
 # ==================== Lifespan ====================
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Startup: initialize SessionManager. Shutdown: save metrics."""
+    """Startup: initialize OTEL tracer + Prometheus metrics. Shutdown: flush and save."""
+    global _otel_tracer, _prometheus_metrics
+
     logger.info("Starting CodeFix API Server ...")
-    # Initialize SessionManager on startup
+
+    # ---- Initialize OTEL tracer ----
+    otel_cfg = OTelConfig.from_env()
+    if otel_cfg.enabled:
+        _otel_tracer = init_otel_tracer(
+            service_name=otel_cfg.service_name,
+            exporter=otel_cfg.exporter,
+            protocol=otel_cfg.protocol,
+            endpoint=otel_cfg.endpoint,
+            enabled=True,
+        )
+        logger.info(
+            f"[Observability] OTEL enabled: exporter={otel_cfg.exporter}, "
+            f"protocol={otel_cfg.protocol}, endpoint={otel_cfg.endpoint}"
+        )
+    else:
+        logger.info("[Observability] OTEL disabled (set OTEL_ENABLED=true to enable)")
+
+    # ---- Initialize Prometheus metrics ----
+    prom_cfg = PrometheusConfig.from_env()
+    if prom_cfg.enabled:
+        _prometheus_metrics = init_prometheus_metrics(
+            port=prom_cfg.port,
+            namespace=prom_cfg.namespace,
+            enabled=True,
+        )
+        # Mount metrics router into FastAPI app
+        metrics_router = _prometheus_metrics.router()
+        if metrics_router is not None:
+            app.include_router(metrics_router)
+            logger.info(
+                f"[Observability] Prometheus metrics enabled: port={prom_cfg.port}, "
+                f"endpoint={prom_cfg.path}"
+            )
+    else:
+        logger.info("[Observability] Prometheus disabled (set PROMETHEUS_ENABLED=true to enable)")
+
+    # ---- Initialize SessionManager ----
     state.init_session_manager(checkpoint_interval_seconds=60.0)
+
     yield
+
     logger.info("Shutting down ...")
-    # Save metrics before shutdown
+
+    # Flush and shutdown OTEL
+    if _otel_tracer is not None:
+        try:
+            _otel_tracer.shutdown(timeout=5.0)
+        except Exception as e:
+            logger.warning(f"[Observability] OTEL shutdown error: {e}")
+
+    # Save SessionManager metrics
     if state.session_manager:
         state.session_manager._save_metrics()
+
     state.executor.shutdown(wait=True)
 
 
@@ -1004,9 +1099,10 @@ async def audit_middleware(request, call_next):
     request_id = request.headers.get("x-request-id", str(uuid.uuid4())[:8])
     t0 = time.perf_counter()
 
-    # Exclude the docs/Swagger endpoints from audit
+    # Exclude the docs/Swagger/metrics endpoints from audit
     path = request.url.path
-    if path.startswith("/docs") or path.startswith("/openapi.json") or path == "/redoc":
+    if (path.startswith("/docs") or path.startswith("/openapi.json")
+            or path == "/redoc" or path == "/metrics"):
         return await call_next(request)
 
     response = await call_next(request)
@@ -1072,114 +1168,188 @@ def fix_bug(req: FixRequest, key_info: dict = Depends(rate_check)):
     This allows different API key owners to have completely isolated memories.
 
     Requires: X-API-Key header.
+
+    Observability: Every /fix call creates an OTEL root span and records
+    Prometheus metrics (agent_invocations_total, agent_latency_seconds, etc.).
     """
     if not state.agent:
         raise HTTPException(status_code=503, detail="Agent not initialized. Set mode via --mode on startup.")
 
-    try:
-        # Resolve namespace: explicit > key owner > default
-        namespace = req.memory_namespace
-        if not namespace and key_info:
-            owner = key_info.get("owner", "")
-            if owner:
-                namespace = _sanitize_namespace(owner)
+    # ---- OTEL: start root trace span ----
+    otel = get_otel_tracer()
+    session_id = req.session_id or str(uuid.uuid4())[:8]
 
-        effective_ns = namespace or "default"
+    with _fix_bug_otel_span(otel, session_id, req) as otel_span:
+        try:
+            # Resolve namespace: explicit > key owner > default
+            namespace = req.memory_namespace
+            if not namespace and key_info:
+                owner = key_info.get("owner", "")
+                if owner:
+                    namespace = _sanitize_namespace(owner)
 
-        # Ensure agent matches the namespace
-        current_ns = getattr(state.agent, '_memory_namespace', None)
-        if current_ns != effective_ns:
-            state.build_agent_for_namespace(
-                state.mode,
-                namespace=effective_ns,
-                model_name=(
-                    getattr(state.ollama_model, 'model_name', None)
-                    if state.mode == "local" else None
-                ),
-                base_url=(
-                    getattr(state.ollama_model, 'base_url', None)
-                    if state.mode == "local" else None
-                ),
-            ) if state.mode == "local" else state.build_agent_for_namespace(
-                state.mode,
-                namespace=effective_ns,
-                model_path=getattr(state.server_model, 'model_path', None),
-                lora_path=getattr(state.server_model, 'lora_path', None),
-            )
+            effective_ns = namespace or "default"
 
-        test_dicts = [tc.model_dump() for tc in req.test_cases]
+            # Ensure agent matches the namespace
+            current_ns = getattr(state.agent, '_memory_namespace', None)
+            if current_ns != effective_ns:
+                state.build_agent_for_namespace(
+                    state.mode,
+                    namespace=effective_ns,
+                    model_name=(
+                        getattr(state.ollama_model, 'model_name', None)
+                        if state.mode == "local" else None
+                    ),
+                    base_url=(
+                        getattr(state.ollama_model, 'base_url', None)
+                        if state.mode == "local" else None
+                    ),
+                ) if state.mode == "local" else state.build_agent_for_namespace(
+                    state.mode,
+                    namespace=effective_ns,
+                    model_path=getattr(state.server_model, 'model_path', None),
+                    lora_path=getattr(state.server_model, 'lora_path', None),
+                )
 
-        # Record session start in SessionManager
-        session_id = req.session_id or str(uuid.uuid4())[:8]
-        if state.session_manager:
-            state.session_manager.start_session(session_id, metadata={
-                "bug_type": req.bug_description[:50],
-                "language": req.language,
-                "memory_namespace": effective_ns,
-            })
+            test_dicts = [tc.model_dump() for tc in req.test_cases]
 
-        result = state.agent.fix_bug(
-            bug_description=req.bug_description,
-            buggy_code=req.buggy_code,
-            test_cases=test_dicts,
-            session_id=session_id,
-        )
-
-        # Also verify externally
-        if result.fixed_code and req.test_cases:
-            verified, err = execute_and_test(
-                result.fixed_code, req.test_cases,
-                sandbox=state.sandbox,
-                language=req.language,
-            )
-        else:
-            verified, err = result.success, None
-
-        # Record session end and metrics
-        if state.session_manager:
-            state.session_manager.end_session(
-                session_id,
-                success=verified,
-                metrics={
+            # Record session start in SessionManager
+            if state.session_manager:
+                state.session_manager.start_session(session_id, metadata={
                     "bug_type": req.bug_description[:50],
-                    "latency_ms": result.total_time_ms,
-                    "iterations": result.total_iterations,
-                    "used_past_reflections": result.used_past_reflections,
-                    "used_skills": result.used_skills or [],
-                    "rag_hit": False,
-                    "e_pool_hit": False,
-                    "x_pool_hit": False,
+                    "language": req.language,
                     "memory_namespace": effective_ns,
-                }
+                })
+
+            # OTEL span: set task-level attributes
+            if otel_span:
+                otel_span.set_attribute(SpanAttrs.SESSION_ID, session_id)
+                otel_span.set_attribute(SpanAttrs.BUG_TYPE, req.bug_description[:50])
+                otel_span.set_attribute(SpanAttrs.LANGUAGE, req.language)
+                otel_span.set_attribute(SpanAttrs.ITERATIONS_TOTAL, req.max_iterations)
+
+            t0 = time.perf_counter()
+
+            result = state.agent.fix_bug(
+                bug_description=req.bug_description,
+                buggy_code=req.buggy_code,
+                test_cases=test_dicts,
+                session_id=session_id,
             )
 
-        return FixResponse(
-            session_id=state.agent._current_session_id,
-            success=result.success,
-            fixed_code=result.fixed_code,
-            total_iterations=result.total_iterations,
-            large_model_calls=result.large_model_calls,
-            total_time_ms=result.total_time_ms,
-            used_reflections=result.used_past_reflections,
-            used_skills=result.used_skills or [],
-            skill_extracted=result.skill_extracted,
-            compute_savings=getattr(result, 'compute_savings', 0.0),
-            iterations=[
-                {
-                    "iteration": it.iteration,
-                    "cot_steps": [s.model_dump() for s in it.cot_steps],
-                    "fixed_code": it.fixed_code,
-                    "execution_result": it.execution_result.model_dump() if it.execution_result else {},
-                }
-                for it in result.iterations
-            ],
-            memory_namespace=effective_ns,
-            error=err if not verified else None,
-        )
+            latency_s = time.perf_counter() - t0
 
-    except Exception as e:
-        logger.exception(f"fix_bug failed: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+            # Also verify externally
+            if result.fixed_code and req.test_cases:
+                verified, err = execute_and_test(
+                    result.fixed_code, req.test_cases,
+                    sandbox=state.sandbox,
+                    language=req.language,
+                )
+            else:
+                verified, err = result.success, None
+
+            success = verified
+
+            # ---- Prometheus: record metrics ----
+            prom = get_prometheus_metrics()
+            if prom:
+                bug_type_label = req.bug_description[:64]
+                prom.record_agent_invocation("CoTReActAgent", phase="fix", success=success)
+                prom.record_agent_latency("CoTReActAgent", round=0, latency_seconds=latency_s)
+                prom.record_bug_fix(bug_type_label, req.language, success=success)
+                prom.record_iterations("CoTReActAgent", result.total_iterations)
+                if result.total_time_ms > 0:
+                    prom.record_agent_latency("CoTReActAgent", round=0, latency_seconds=result.total_time_ms / 1000.0)
+                # Sync active sessions
+                if state.session_manager:
+                    sync_session_metrics(state.session_manager)
+
+            # ---- OTEL: record result attributes ----
+            if otel_span:
+                otel_span.set_attribute(SpanAttrs.SUCCESS, success)
+                otel_span.set_attribute(SpanAttrs.ITERATION, result.total_iterations)
+                otel_span.set_attribute(SpanAttrs.ITERATIONS_TOTAL, req.max_iterations)
+                otel_span.set_attribute("result.large_model_calls", result.large_model_calls)
+                if result.used_skills:
+                    otel_span.set_attribute("result.skills_used", len(result.used_skills))
+
+            # Record session end and metrics
+            if state.session_manager:
+                state.session_manager.end_session(
+                    session_id,
+                    success=success,
+                    metrics={
+                        "bug_type": req.bug_description[:50],
+                        "latency_ms": result.total_time_ms,
+                        "iterations": result.total_iterations,
+                        "used_past_reflections": result.used_past_reflections,
+                        "used_skills": result.used_skills or [],
+                        "rag_hit": False,
+                        "e_pool_hit": False,
+                        "x_pool_hit": False,
+                        "memory_namespace": effective_ns,
+                    }
+                )
+
+            return FixResponse(
+                session_id=state.agent._current_session_id,
+                success=result.success,
+                fixed_code=result.fixed_code,
+                total_iterations=result.total_iterations,
+                large_model_calls=result.large_model_calls,
+                total_time_ms=result.total_time_ms,
+                used_reflections=result.used_past_reflections,
+                used_skills=result.used_skills or [],
+                skill_extracted=result.skill_extracted,
+                compute_savings=getattr(result, 'compute_savings', 0.0),
+                iterations=[
+                    {
+                        "iteration": it.iteration,
+                        "cot_steps": [s.model_dump() for s in it.cot_steps],
+                        "fixed_code": it.fixed_code,
+                        "execution_result": it.execution_result.model_dump() if it.execution_result else {},
+                    }
+                    for it in result.iterations
+                ],
+                memory_namespace=effective_ns,
+                error=err if not verified else None,
+            )
+
+        except Exception as e:
+            # ---- Error instrumentation ----
+            prom = get_prometheus_metrics()
+            if prom:
+                prom.record_agent_invocation("CoTReActAgent", phase="fix", success=False)
+            if otel_span:
+                otel_span.set_error(str(e))
+                otel_span.set_attribute(SpanAttrs.SUCCESS, False)
+
+            logger.exception(f"fix_bug failed: {e}")
+            raise HTTPException(status_code=500, detail=str(e))
+
+
+def _fix_bug_otel_span(otel, session_id: str, req: FixRequest):
+    """
+    Start an OTEL span for /fix endpoint.
+    Falls back to no-op if OTEL is not enabled.
+    """
+    if otel is None:
+        from observability.otel_tracer import _NoOpOtelSpan
+        return _NoOpOtelSpan().__enter__() if hasattr(_NoOpOtelSpan(), "__enter__") else _NoOpOtelSpan()
+
+    return otel.start_span(
+        name=f"/fix.{session_id}",
+        kind="task",
+        phase="fix",
+        attributes={
+            SpanAttrs.TASK_ID: session_id,
+            SpanAttrs.SESSION_ID: session_id,
+            SpanAttrs.BUG_TYPE: req.bug_description[:50],
+            SpanAttrs.LANGUAGE: req.language,
+            SpanAttrs.ITERATIONS_TOTAL: req.max_iterations,
+        },
+    )
 
 
 @app.post("/eval", response_model=Dict)

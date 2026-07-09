@@ -19,11 +19,21 @@ from __future__ import annotations
 
 import json
 import time
+import logging
 import threading
 from dataclasses import dataclass, field, asdict
 from typing import Optional, Callable, Generator, Dict, Any, List
 from enum import Enum
 from queue import Queue, Empty
+
+
+logger = logging.getLogger(__name__)
+if not logger.handlers:
+    logger.addHandler(logging.NullHandler())
+
+
+# Drop-count callback trigger thresholds (avoid spamming observability on every drop).
+_DROP_REPORT_MARKS = (1, 10, 50, 100)
 
 
 class EventType(str, Enum):
@@ -86,12 +96,36 @@ class StreamingEmitter:
             print(event.type, event.data)
     """
 
-    def __init__(self, queue_size: int = 200):
+    def __init__(
+        self,
+        queue_size: int = 200,
+        drop_callback: Optional[Callable[[int], None]] = None,
+    ):
         self._queue: Queue = Queue(maxsize=queue_size)
         self._done = threading.Event()
         self._done.clear()
         self._seq = 0
         self._lock = threading.Lock()
+        # Observability: total number of events dropped because the queue was full.
+        self._dropped_total: int = 0
+        # Optional Prometheus-style counter hook: invoked at most at thresholds (1, 10, 50, 100, ...).
+        self._drop_callback: Optional[Callable[[int], None]] = drop_callback
+
+    def _record_drop(self) -> None:
+        """Increment drop counter and fire observability callback on threshold marks."""
+        self._dropped_total += 1
+        logger.warning(
+            "[StreamingEmitter] event dropped, total=%d",
+            self._dropped_total,
+        )
+        if self._drop_callback is not None and self._dropped_total in _DROP_REPORT_MARKS:
+            try:
+                self._drop_callback(self._dropped_total)
+            except Exception as cb_exc:
+                # Never let an observability hook break the emit path.
+                logger.warning(
+                    "[StreamingEmitter] drop_callback raised: %s", cb_exc,
+                )
 
     def emit(
         self,
@@ -112,13 +146,23 @@ class StreamingEmitter:
         try:
             self._queue.put_nowait(event)
         except Exception:
-            # 队列满时丢弃最旧的事件
+            # 队列满时：记录一次丢弃（最常见路径），再尝试淘汰最旧事件后写入。
+            self._record_drop()
             try:
                 self._queue.get_nowait()
                 self._queue.put_nowait(event)
             except Exception:
-                pass
+                # 第二层兜底：淘汰 + 重写也失败（如队列为 0 容量），再记一次丢弃。
+                self._record_drop()
         return event
+
+    def stats(self) -> Dict[str, int]:
+        """Return a lightweight observability snapshot of the emitter."""
+        return {
+            "dropped_total": self._dropped_total,
+            "queue_size_now": self._queue.qsize(),
+            "queue_max": self._queue.maxsize,
+        }
 
     def emit_sse(self, event_type: str, data: Dict[str, Any], iteration: int = 0) -> str:
         """发射并直接返回 SSE 字符串"""

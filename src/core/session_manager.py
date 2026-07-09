@@ -25,6 +25,14 @@ Redis Backend (optional):
     export REDIS_URL=redis://localhost:6379/0
     # Optional TTL (seconds), default 86400 (24h)
     export SESSION_BACKEND_TTL=86400
+
+MySQL Backend (optional):
+    export SESSION_BACKEND=mysql
+    export MYSQL_HOST=localhost
+    export MYSQL_PORT=3306
+    export MYSQL_USER=root
+    export MYSQL_PASSWORD=your_password
+    export MYSQL_DATABASE=codefix
 """
 
 from __future__ import annotations
@@ -42,6 +50,9 @@ from threading import Lock
 from collections import defaultdict
 
 logger = logging.getLogger(__name__)
+
+# Shared Redis session backend machinery (lazy client, key helpers, stats).
+from src.memory.redis_session_backend import BaseRedisSessionBackend  # noqa: E402
 
 
 # ==================== Session Backend Protocol ====================
@@ -104,25 +115,50 @@ class FileSessionBackend:
         return True
 
 
-class RedisSessionBackend:
+class RedisSessionBackend(BaseRedisSessionBackend):
     """
     Redis-backed session storage for distributed/high-availability deployments.
 
     Key structure:
       codefix:session:{session_id}   - checkpoint JSON
       codefix:sessions:index         - sorted set of active session IDs by timestamp
+
+    Inherits the lazy client, key/index helpers, and stats counter from
+    :class:`BaseRedisSessionBackend`.  The public surface
+    (``save_session`` / ``load_session`` / ``delete_session`` /
+    ``list_sessions`` / ``is_available``) is unchanged so existing
+    callers continue to work.
     """
 
-    SESSION_KEY_PREFIX = "codefix:session:"
-    SESSIONS_INDEX_KEY = "codefix:sessions:index"
+    # Class constants inherited from the base; redeclared for backwards
+    # compatibility with any caller that introspects them on this class.
+    SESSION_KEY_PREFIX = BaseRedisSessionBackend.SESSION_KEY_PREFIX
+    SESSIONS_INDEX_KEY = BaseRedisSessionBackend.SESSIONS_INDEX_KEY
 
     def __init__(self, url: Optional[str] = None, ttl_seconds: int = 86400):
-        self.url = url or os.environ.get("REDIS_URL", "redis://localhost:6379/0")
-        self.ttl_seconds = ttl_seconds
-        self._client = None
-        self._connect()
+        resolved_url = url or os.environ.get("REDIS_URL", "redis://localhost:6379/0")
+        super().__init__(
+            redis_url=resolved_url,
+            namespace="default",
+            ttl_seconds=ttl_seconds,
+            fallback_dir=None,
+        )
+        self.url = resolved_url
+        # Legacy attribute used by callers that introspect the
+        # underlying connection without going through :meth:`is_available`.
+        self._client: Optional[Any] = None
+        try:
+            self._connect()
+        except ImportError:
+            # ``redis`` not installed — surface the same error as before so
+            # external callers see identical behaviour.
+            raise
+        except Exception as e:
+            logger.error(f"[RedisSessionBackend] Failed to connect to Redis at {self.url}: {e}")
+            raise
 
     def _connect(self):
+        """Eagerly establish the Redis connection (legacy behaviour)."""
         try:
             import redis
             self._client = redis.from_url(
@@ -133,6 +169,9 @@ class RedisSessionBackend:
                 socket_timeout=5,
             )
             self._client.ping()
+            # Share the client with the base class so its helpers can
+            # reuse the same connection.
+            self._redis = self._client
             logger.info(f"[RedisSessionBackend] Connected to {self.url}")
         except ImportError:
             logger.error(
@@ -140,42 +179,40 @@ class RedisSessionBackend:
                 "Install with: pip install redis"
             )
             raise
-        except Exception as e:
-            logger.error(f"[RedisSessionBackend] Failed to connect to Redis at {self.url}: {e}")
-            raise
 
     def _session_key(self, session_id: str) -> str:
-        return f"{self.SESSION_KEY_PREFIX}{session_id}"
+        # Delegates to the canonical key builder in the base class.
+        return self._key(session_id)
 
     def save_session(self, session_id: str, data: Dict) -> None:
-        import redis
-        key = self._session_key(session_id)
-        payload = json.dumps(data, ensure_ascii=False)
-        pipe = self._client.pipeline()
-        pipe.set(key, payload, ex=self.ttl_seconds)
-        pipe.zadd(self.SESSIONS_INDEX_KEY, {session_id: time.time()})
-        pipe.execute()
+        # Use the base pipeline save so the TTL refresh + index update
+        # are atomic.  We store the JSON payload under a single hash
+        # field to keep the HSET semantics consistent.
+        import json as _json
+        payload = {"json": _json.dumps(data, ensure_ascii=False)}
+        self._pipeline_save(session_id, payload)
 
     def load_session(self, session_id: str) -> Optional[Dict]:
-        key = self._session_key(session_id)
-        raw = self._client.get(key)
+        import json as _json
+        raw = self._load(session_id)
         if raw is None:
             return None
         try:
-            return json.loads(raw)
-        except json.JSONDecodeError as e:
+            return _json.loads(raw["json"])
+        except (KeyError, _json.JSONDecodeError) as e:
             logger.warning(f"[RedisSessionBackend] Corrupt checkpoint {session_id}: {e}")
             return None
 
     def delete_session(self, session_id: str) -> None:
-        key = self._session_key(session_id)
-        pipe = self._client.pipeline()
-        pipe.delete(key)
+        client = self._get_client()
+        pipe = client.pipeline()
+        pipe.delete(self._key(session_id))
         pipe.zrem(self.SESSIONS_INDEX_KEY, session_id)
         pipe.execute()
 
     def list_sessions(self) -> List[Dict]:
-        session_ids = self._client.zrevrange(self.SESSIONS_INDEX_KEY, 0, -1)
+        client = self._get_client()
+        session_ids = client.zrevrange(self.SESSIONS_INDEX_KEY, 0, -1)
         results = []
         for sid in session_ids:
             data = self.load_session(sid)
@@ -195,12 +232,220 @@ class RedisSessionBackend:
             return False
 
 
+class MySQLSessionBackend:
+    """
+    MySQL-backed session storage for production deployments.
+
+    Table structure:
+        CREATE TABLE sessions (
+            session_id VARCHAR(64) PRIMARY KEY,
+            task_id VARCHAR(64),
+            iteration INT DEFAULT 0,
+            checkpoint_at DATETIME,
+            elapsed_seconds FLOAT DEFAULT 0,
+            state JSON,
+            metadata JSON,
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            updated_at DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+            INDEX idx_task_id (task_id),
+            INDEX idx_checkpoint_at (checkpoint_at)
+        );
+    """
+
+    TABLE_NAME = "sessions"
+
+    def __init__(
+        self,
+        host: str = None,
+        port: int = None,
+        user: str = None,
+        password: str = None,
+        database: str = None,
+        charset: str = "utf8mb4",
+        pool_size: int = 5,
+        pool_recycle: int = 3600,
+    ):
+        self.host = host or os.environ.get("MYSQL_HOST", "localhost")
+        self.port = port or int(os.environ.get("MYSQL_PORT", "3306"))
+        self.user = user or os.environ.get("MYSQL_USER", "root")
+        self.password = password or os.environ.get("MYSQL_PASSWORD", "")
+        self.database = database or os.environ.get("MYSQL_DATABASE", "codefix")
+        self.charset = charset
+        self.pool_size = pool_size
+        self.pool_recycle = pool_recycle
+        self._pool = None
+        self._ensure_table()
+
+    def _get_connection(self):
+        """Get a connection from the pool."""
+        import pymysql
+        from pymysql.cursors import DictCursor
+        return pymysql.connect(
+            host=self.host,
+            port=self.port,
+            user=self.user,
+            password=self.password,
+            database=self.database,
+            charset=self.charset,
+            cursorclass=DictCursor,
+            autocommit=False,
+        )
+
+    def _ensure_table(self):
+        """Create the sessions table if it doesn't exist."""
+        conn = self._get_connection()
+        try:
+            with conn.cursor() as cursor:
+                cursor.execute(f"""
+                    CREATE TABLE IF NOT EXISTS {self.TABLE_NAME} (
+                        session_id VARCHAR(64) PRIMARY KEY,
+                        task_id VARCHAR(64),
+                        iteration INT DEFAULT 0,
+                        checkpoint_at DATETIME,
+                        elapsed_seconds FLOAT DEFAULT 0,
+                        state JSON,
+                        metadata JSON,
+                        created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                        updated_at DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+                        INDEX idx_task_id (task_id),
+                        INDEX idx_checkpoint_at (checkpoint_at)
+                    ) ENGINE=InnoDB DEFAULT CHARSET={self.charset}
+                """)
+            conn.commit()
+            logger.info(f"[MySQLSessionBackend] Table {self.TABLE_NAME} ready")
+        finally:
+            conn.close()
+
+    def save_session(self, session_id: str, data: Dict) -> None:
+        """Save or update a session checkpoint."""
+        import pymysql
+        conn = self._get_connection()
+        try:
+            with conn.cursor() as cursor:
+                cursor.execute(f"""
+                    INSERT INTO {self.TABLE_NAME}
+                    (session_id, task_id, iteration, checkpoint_at, elapsed_seconds, state, metadata)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s)
+                    ON DUPLICATE KEY UPDATE
+                        task_id = VALUES(task_id),
+                        iteration = VALUES(iteration),
+                        checkpoint_at = VALUES(checkpoint_at),
+                        elapsed_seconds = VALUES(elapsed_seconds),
+                        state = VALUES(state),
+                        metadata = VALUES(metadata)
+                """, (
+                    session_id,
+                    data.get("task_id"),
+                    data.get("iteration", 0),
+                    data.get("checkpoint_at"),
+                    data.get("elapsed_seconds", 0),
+                    json.dumps(data.get("state", {}), ensure_ascii=False),
+                    json.dumps(data.get("metadata", {}), ensure_ascii=False),
+                ))
+            conn.commit()
+        finally:
+            conn.close()
+
+    def load_session(self, session_id: str) -> Optional[Dict]:
+        """Load a session by session_id."""
+        import pymysql
+        conn = self._get_connection()
+        try:
+            with conn.cursor() as cursor:
+                cursor.execute(f"""
+                    SELECT session_id, task_id, iteration, checkpoint_at,
+                           elapsed_seconds, state, metadata
+                    FROM {self.TABLE_NAME}
+                    WHERE session_id = %s
+                """, (session_id,))
+                row = cursor.fetchone()
+                if row is None:
+                    return None
+                return self._row_to_dict(row)
+        finally:
+            conn.close()
+
+    def _row_to_dict(self, row: Dict) -> Dict:
+        """Convert a database row to a session dict."""
+        if row is None:
+            return None
+        result = {
+            "session_id": row["session_id"],
+            "task_id": row["task_id"],
+            "iteration": row["iteration"],
+            "checkpoint_at": row["checkpoint_at"].isoformat() if row["checkpoint_at"] else None,
+            "elapsed_seconds": row["elapsed_seconds"],
+            "state": json.loads(row["state"]) if row["state"] else {},
+            "metadata": json.loads(row["metadata"]) if row["metadata"] else {},
+        }
+        return result
+
+    def delete_session(self, session_id: str) -> None:
+        """Delete a session."""
+        import pymysql
+        conn = self._get_connection()
+        try:
+            with conn.cursor() as cursor:
+                cursor.execute(f"""
+                    DELETE FROM {self.TABLE_NAME} WHERE session_id = %s
+                """, (session_id,))
+            conn.commit()
+        finally:
+            conn.close()
+
+    def list_sessions(self, limit: int = 100) -> List[Dict]:
+        """List recent sessions ordered by checkpoint time."""
+        import pymysql
+        conn = self._get_connection()
+        try:
+            with conn.cursor() as cursor:
+                cursor.execute(f"""
+                    SELECT session_id, task_id, iteration, checkpoint_at, elapsed_seconds
+                    FROM {self.TABLE_NAME}
+                    ORDER BY checkpoint_at DESC
+                    LIMIT %s
+                """, (limit,))
+                rows = cursor.fetchall()
+                return [
+                    {
+                        "session_id": r["session_id"],
+                        "iteration": r["iteration"],
+                        "checkpoint_at": r["checkpoint_at"].isoformat() if r["checkpoint_at"] else None,
+                        "elapsed_seconds": r["elapsed_seconds"],
+                    }
+                    for r in rows
+                ]
+        finally:
+            conn.close()
+
+    def is_available(self) -> bool:
+        """Check if MySQL is reachable."""
+        try:
+            conn = self._get_connection()
+            conn.close()
+            return True
+        except Exception:
+            return False
+
+    def count_sessions(self) -> int:
+        """Return total session count."""
+        import pymysql
+        conn = self._get_connection()
+        try:
+            with conn.cursor() as cursor:
+                cursor.execute(f"SELECT COUNT(*) as cnt FROM {self.TABLE_NAME}")
+                return cursor.fetchone()["cnt"]
+        finally:
+            conn.close()
+
+
 def _build_backend() -> SessionBackend:
     """
     Build the session backend based on environment configuration.
 
-    Defaults to FileSessionBackend. Set SESSION_BACKEND=redis (and REDIS_URL)
-    to switch to Redis.
+    Defaults to FileSessionBackend. Set SESSION_BACKEND to switch:
+      - "redis"   → RedisSessionBackend (REDIS_URL env var)
+      - "mysql"   → MySQLSessionBackend (MYSQL_HOST/PORT/USER/PASSWORD/DATABASE env vars)
     """
     backend = os.environ.get("SESSION_BACKEND", "").lower()
     if backend == "redis":
@@ -208,6 +453,9 @@ def _build_backend() -> SessionBackend:
         ttl = int(os.environ.get("SESSION_BACKEND_TTL", "86400"))
         logger.info(f"[SessionManager] Using Redis backend: {redis_url} (TTL={ttl}s)")
         return RedisSessionBackend(url=redis_url, ttl_seconds=ttl)
+    if backend == "mysql":
+        logger.info("[SessionManager] Using MySQL backend")
+        return MySQLSessionBackend()
     logger.info("[SessionManager] Using file-based session backend")
     return None  # Caller provides the FileSessionBackend when None
 
@@ -334,13 +582,14 @@ class SessionManager:
 
         self._backend = _build_backend()
         self._using_redis = isinstance(self._backend, RedisSessionBackend)
+        self._using_mysql = isinstance(self._backend, MySQLSessionBackend)
         self._file_backend = FileSessionBackend(self.checkpoint_dir)
 
         if self._backend is None:
             self._backend = self._file_backend
 
         logger.info(
-            f"[SessionManager] Initialized (redis={self._using_redis}). "
+            f"[SessionManager] Initialized (redis={self._using_redis}, mysql={self._using_mysql}). "
             f"sessions={sessions_dir}, checkpoints={checkpoint_dir}"
         )
 

@@ -76,6 +76,9 @@ class MemoryConfig:
     # Redis session store (optional)
     redis_url: Optional[str] = None  # e.g. "redis://localhost:6379/0"
     session_redis_enabled: bool = False
+    # Namespace memory cache (LRU + TTL eviction)
+    namespace_cache_max_size: int = 20
+    namespace_cache_ttl_seconds: int = 3600
 
 
 @dataclass
@@ -217,6 +220,12 @@ class Config:
         self.memory.redis_url = os.environ.get("REDIS_URL")
         self.memory.session_redis_enabled = os.environ.get(
             "SESSION_REDIS_ENABLED", "false").lower() == "true"
+        # Namespace cache (LRU + TTL)
+        self.memory.namespace_cache_max_size = int(os.environ.get(
+            "NAMESPACE_CACHE_MAX_SIZE", str(self.memory.namespace_cache_max_size)))
+        self.memory.namespace_cache_ttl_seconds = int(os.environ.get(
+            "NAMESPACE_CACHE_TTL_SECONDS",
+            str(self.memory.namespace_cache_ttl_seconds)))
 
         # Training config
         self.training.output_dir = os.environ.get(
@@ -302,6 +311,10 @@ LOG_DIR=logs
 # ---- Audit Log ----
 AUDIT_LOG_MAX_BYTES=10485760
 AUDIT_LOG_MAX_LINES=100000
+
+# ---- Namespace Cache (LRU + TTL) ----
+NAMESPACE_CACHE_MAX_SIZE=20
+NAMESPACE_CACHE_TTL_SECONDS=3600
 
 # ---- RAG ----
 KB_PATH=./runs/bug_fixes.json

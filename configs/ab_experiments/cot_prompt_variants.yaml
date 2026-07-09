@@ -1,0 +1,70 @@
+# A/B Experiment: CoT Prompt Variants
+# =====================================
+# 验证不同 Chain-of-Thought prompt 策略对 pass@1 的影响
+# 参考 MAC 论文与 DECENTMEM 中的 prompt engineering 实验
+
+experiment_id: cot_prompt_variants
+name: CoT Prompt 变体实验
+description: |
+  测试不同 CoT prompt 策略对 pass@1 的影响。
+  对照组使用现有的 4-step CoT 模板（识别 → 根因 → 策略 → 边界检查）；
+  实验组在 4-step 基础上增加：先输出 sub-goals 再逐步执行，
+  并要求在最后总结 self-check 是否通过所有边界用例。
+
+# 实验状态: draft / running / paused / completed / archived
+status: running
+
+# 流量分割模式: hash (基于 request_id hash) / user_id / round_robin
+traffic_split_mode: hash
+
+# 全局流量比例（1.0 = 全部流量参与实验；0.3 = 只 30% 流量进实验）
+traffic_ratio: 1.0
+
+# 实验时间窗口（None 表示无限制）
+start_time: null
+end_time: null
+
+# 标签
+tags:
+  - prompt
+  - cot
+  - quality
+
+# 最小样本量（达到后结果才可信）
+min_sample_size: 40
+
+# 追踪的指标
+metrics_to_track:
+  - pass_at_1
+  - latency_ms
+  - tokens
+  - quality_score
+  - total_rounds
+
+# 实验分组
+variants:
+  - variant_id: control
+    description: 现有 4-step CoT（基线）
+    traffic_ratio: 0.5
+    is_control: true
+    # 参数（会被注入到 SolverAgent / CoTReActAgent）
+    params:
+      temperature: 0.7
+      max_tokens: 1024
+      num_cot_steps: 4
+    prompt_suffix: ""
+    prompt_prefix: ""
+
+  - variant_id: enhanced_cot
+    description: 增强版 CoT：sub-goals + self-check
+    traffic_ratio: 0.5
+    is_control: false
+    params:
+      temperature: 0.7
+      max_tokens: 1536
+      num_cot_steps: 6  # 增加 2 步：sub-goals 拆解 + self-check
+    prompt_suffix: |
+      Before fixing, explicitly enumerate the sub-goals you need to accomplish.
+      After your fix, perform a self-check by tracing through 2-3 boundary inputs
+      and confirm your fix handles all of them. If self-check fails, revise.
+    prompt_prefix: "[Plan sub-goals first, then fix, then verify]"

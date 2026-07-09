@@ -1,0 +1,38 @@
+{
+  "$schema": "https://modelcontextprotocol.io/specification/2024/11/05/schema",
+  "mcpServers": {
+    "codefix-filesystem": {
+      "command": "python",
+      "args": [
+        "-m",
+        "src.mcp.cli",
+        "--mode",
+        "filesystem"
+      ],
+      "env": {},
+      "description": "CodeFix-Agent 文件系统操作：读取源码、搜索代码、提取代码结构"
+    },
+    "codefix-git": {
+      "command": "python",
+      "args": [
+        "-m",
+        "src.mcp.cli",
+        "--mode",
+        "git"
+      ],
+      "env": {},
+      "description": "CodeFix-Agent Git 操作：读取历史、blame、diff，辅助理解 bug 上下文"
+    },
+    "codefix-full": {
+      "command": "python",
+      "args": [
+        "-m",
+        "src.mcp.cli",
+        "--mode",
+        "full"
+      ],
+      "env": {},
+      "description": "CodeFix-Agent 完整工具集（filesystem + git）"
+    }
+  }
+}

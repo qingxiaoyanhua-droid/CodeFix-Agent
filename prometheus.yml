@@ -1,0 +1,71 @@
+# Prometheus Configuration for CodeFix-Agent
+# =========================================
+# Place this file at: ./prometheus.yml
+# Run Prometheus:  docker run -p 9090:9090 -v $(pwd)/prometheus.yml:/etc/prometheus/prometheus.yml prom/prometheus
+#
+# Or with docker-compose:  docker-compose up -d prometheus
+
+global:
+  scrape_interval: 15s       # How often to scrape targets
+  evaluation_interval: 15s   # How often to evaluate rules
+  # Attach labels to all scraped metrics
+  external_labels:
+    cluster: 'codefix-agent'
+    environment: 'development'
+
+# Alertmanager configuration (optional, for alerting)
+# alerting:
+#   alertmanagers:
+#     - static_configs:
+#         - targets:
+#           # - alertmanager:9093
+
+# Rule files (optional, for recording rules / alerts)
+# rule_files:
+#   - "rules/*.yml"
+
+# Scrape targets
+scrape_configs:
+  # ---- CodeFix-Agent API Server ----
+  # Scrapes the /metrics endpoint exposed by FastAPI
+  - job_name: 'codefix-agent'
+    static_configs:
+      - targets: ['host.docker.internal:8000']
+        labels:
+          service: 'codefix-agent-api'
+          port: '8000'
+    scrape_interval: 15s
+    scrape_timeout: 10s
+    metrics_path: '/metrics'
+    # Optional: add auth if needed
+    # basic_auth:
+    #   username: 'prometheus'
+    #   password: 'YOUR_PASSWORD'
+
+  # ---- Optional: Separate Prometheus metrics server (port 9090) ----
+  # Enable this if running the metrics HTTP server on a dedicated port
+  # - job_name: 'codefix-agent-standalone'
+  #   static_configs:
+  #     - targets: ['host.docker.internal:9090']
+  #       labels:
+  #         service: 'codefix-agent-prometheus'
+  #         port: '9090'
+  #   scrape_interval: 15s
+  #   scrape_timeout: 10s
+
+  # ---- Prometheus itself ----
+  - job_name: 'prometheus'
+    static_configs:
+      - targets: ['localhost:9090']
+    # Include Prometheus self-monitoring
+    metrics_path: '/metrics'
+
+# ---- Remote Write (optional, send metrics to a central Prometheus) ----
+# remote_write:
+#   - url: http://remote-prometheus:9090/api/v1/write
+#     # Optional: queue config for high cardinality
+#     queue_config:
+#       capacity: 10000
+#       max_shards: 5
+#       min_shards: 1
+#       max_samples_per_send: 500

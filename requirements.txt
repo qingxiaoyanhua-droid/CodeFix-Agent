@@ -1,6 +1,19 @@
 # Core dependencies
 numpy>=1.21.0
 requests>=2.28.0
+# A/B experiment framework
+pyyaml>=6.0
+
+# Web/API runtime
+fastapi>=0.110.0
+pydantic>=2.0.0
+# Prometheus metrics client
+prometheus-client>=0.19.0
+# Token estimation (tiktoken encoder for pre-call budgeting)
+tiktoken>=0.5.0
+# Async utilities (stdlib in py3.10+, listed for py3.8 compat)
+asyncio>=3.4.3
+
 
 # Code quality
 ruff>=0.1.0
@@ -32,3 +45,12 @@ ruff>=0.1.0
 pytest>=7.0.0
 black>=23.0.0
 isort>=5.12.0
+
+# ---- Observability (OpenTelemetry + Prometheus) ----
+# Core OTel API and SDK
+opentelemetry-api>=1.22.0
+opentelemetry-sdk>=1.22.0
+# OTLP exporter (supports gRPC + HTTP protocols)
+opentelemetry-exporter-otlp>=1.22.0
+# Prometheus metrics client
+prometheus-client>=0.19.0

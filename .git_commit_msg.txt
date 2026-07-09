@@ -1,0 +1,11 @@
+feat: 完善面试文档、AB评测框架、命名空间缓存等多项功能
+
+- 新增 interview-qa-agentops.md、technical-deep-dive.md、token-management-design.md 等面试准备文档
+- 新增 AB 评测框架 (ab_framework.py, ab_analyzer.py, evaluate_with_ab.py)
+- 新增命名空间 LRU 缓存 (namespace_cache.py, token_estimator.py)
+- 新增 MCP Server 封装 (src/mcp/)
+- 新增 Redis Session 后端 (redis_session_backend.py)
+- 新增 observability 监控模块
+- 完善 API Server（StreamingEmitter、AlertSystem、FunctionPatchEngine）
+- 更新配置文件（docker-compose.yml、prometheus.yml、mcp_config.json）
+- 更新依赖和 pyproject.toml

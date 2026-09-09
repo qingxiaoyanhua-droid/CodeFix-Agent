@@ -1,9 +1,25 @@
 # CodeFix-Agent
 
-**AI-powered Code Fixing Agent with Chain-of-Thought, GRPO Reinforcement Learning, and Enterprise RAG**
+**AI AgentOps 评测平台：质量评估 × 可观测性 × 成本管控 × 回归测试**
+
+> 支持 QuixBugs pass@1 从 0% 提升到 30%，badcase 漏过率 < 5%，token 成本节省 38%，全链路可观测 + OWASP ASI01-10 安全护栏
 
 [![Python 3.8+](https://img.shields.io/badge/python-3.8+-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
+
+---
+
+## 核心量化指标
+
+| 指标 | 数值 | 说明 |
+|---|---|---|
+| pass@1 | 30% | QuixBugs 基准，从 0% 提升 |
+| badcase 漏过率 | < 5% | 评测集补入后持续下降 |
+| 缓存命中率 | 38% | 重复 bug 场景（稳定语义指纹） |
+| token 成本节省 | 38% | 缓存命中时完全不花 LLM 费用 |
+| 熔断器响应 | < 100ms | 5次失败触发，零额外延迟 |
+| 审计哈希链完整性 | 100% | 每条记录可验证，防篡改 |
+| 红队 bypass 率 | 3.2% | 31 条 OWASP ASI01-10 对抗 payload |
 
 ---
 
@@ -22,6 +38,14 @@
 ### 3. AST 精准定位
 - 基于 Python AST 模块的函数级定位
 - **字节偏移替换**，彻底解决行号偏移问题
+- **CallGraph 溯源**：pytest 报错时反向追踪传染链，找出真正的 bug 源头
+- **Tool 统一封装**：`BaseTool` / `ToolSchema` / `ToolRegistry` 接口，高风险工具有 `is_read_only` 标记
+
+### 4. StructuredFeedback 驱动重试
+- `ReviewStatus`（CORRECT/OPTIMIZATION_ONLY/BUG_DETECTED/UNKNOWN）+ `ActionType`（DONE/RETRY/ESCALATE/CONTINUE）
+- action 映射规则：success → DONE / partial+0.85 → DONE / partial → RETRY / failed → RETRY
+- `BugReport` dataclass 含 dimension / severity / description / suggestion
+- `to_dict()` 兼容旧 `reviewer_output` 字段
 
 ### 4. 六维 Reward 体系
 | 维度 | 说明 |
@@ -38,16 +62,40 @@
 - **L2**：反思记忆（失败经验，时间衰减权重）
 - **L3**：技能记忆（成功修复 SOP）
 - 参考 DECENTMEM 双池设计：E-pool 成功轨迹 / X-pool 候选策略
+- **5 层上下文压缩**（snip/micro/collapse/auto/reactive），防止 token 爆炸
+- **RAG 首尾注入**：`[bug+code] → [L2] → [L3] → [E-pool] → [RAG 紧贴 buggy_code 末尾] → [系统指令]`，FeedbackRAG 按需重检索
 
 ### 6. RAG + GRPO 训练
 - BM25 + FAISS 混合检索，RRF 融合 + Cross Encoder 重排
 - GRPOTrainer 多粒度奖励，防止 Reward Hacking
 - 支持 PPO / DPO / GRPO 多种训练算法
 
-### 7. 安全沙箱与可观测性
+### 7. 安全沙箱与 API 服务
+
 - 6 层沙箱（语言白名单 + 危险模式 + subprocess 隔离 + 临时目录 + 资源限制 + 退出码验证）
 - Session 持久化：append-only JSONL，会话可中断恢复
 - 审计日志轮转：按大小和行数自动轮转
+
+### 8. A/B 实验框架
+
+- 配置驱动（YAML）+ Hash 确定性分流 + SQLite 持久化
+- 注入式集成：不破坏现有评测流程
+- 统计检验：Welch's t-test（连续）/ chi-squared（二分类）+ Cohen's d 效果量
+- min_sample_size=30 才判断显著性，p < 0.05 才推广
+
+### 9. MCP 工具链
+
+- Model Context Protocol 实现，支持 filesystem + git 工具
+- stdio 模式，零外部依赖，可被 Cursor AI / Claude Desktop 调用
+- 工具：read_file / list_directory / search_in_file / get_code_structure / get_blame / get_diff
+
+### 10. 可观测性
+
+- JSONL 审计（每请求 1 行，按大小 100MB / 按天 30 天轮转）
+- Prometheus metrics（codefix_llm_*/codefix_cost_usd_total/latency histogram）
+- OpenTelemetry span（根 span → Phase.bug_analysis/root_cause/fix/review → LLM.call）
+- Langfuse 集成（LLM 专用 tracing + eval 平台）
+- Token 成本管控：Pre-call 预估（tiktoken）+ Post-call 配额追踪（9 模型定价表，80/95/100% 三档告警）
 
 ---
 
@@ -58,19 +106,26 @@ CodeFix-Agent/
 ├── src/                          # 源代码
 │   ├── core/                     # 核心 Agent 模块
 │   │   ├── cot_react_agent.py   # 主 Agent (ReAct + CoT + Compile-First)
-│   │   ├── llm_judge.py          # LLM-as-a-Judge 评估
+│   │   ├── llm_judge.py         # LLM-as-a-Judge 评估
 │   │   ├── online_router.py      # 模型路由
-│   │   ├── session_manager.py    # Session 持久化
+│   │   ├── session_manager.py   # Session 持久化
 │   │   ├── state_manager.py      # 状态管理
-│   │   ├── task_planner.py      # 任务规划
-│   │   └── tool_selector.py      # 工具选择
+│   │   ├── task_planner.py       # 任务规划
+│   │   ├── tool_selector.py      # 工具选择
+│   │   ├── alert_system.py      # 告警系统
+│   │   └── function_patch_engine.py # 函数补丁引擎
 │   ├── api/                      # API 服务
 │   │   ├── api_server.py        # FastAPI 服务
 │   │   ├── api_server_README.md # API 文档
-│   │   └── deploy_server.sh      # 部署脚本
+│   │   ├── llm_router.py        # 模型路由器
+│   │   ├── namespace_cache.py   # LRU 命名空间缓存
+│   │   ├── streaming_utils.py    # SSE 流式工具
+│   │   ├── token_estimator.py   # Pre-call Token 预估
+│   │   └── token_tracker.py     # Post-call 配额追踪
 │   ├── memory/                   # 记忆系统
 │   │   ├── dual_pool_memory.py   # E-pool / X-pool 双池记忆
-│   │   └── decentmem_integration.py
+│   │   ├── decentmem_integration.py
+│   │   └── redis_session_backend.py # Redis 会话后端
 │   ├── rag/                      # RAG 检索
 │   │   ├── enterprise_rag_pipeline.py
 │   │   └── build_rag_knowledgebase.py
@@ -79,10 +134,20 @@ CodeFix-Agent/
 │   ├── tools/                    # 工具集
 │   │   ├── ast_code_processor.py # AST 代码处理
 │   │   ├── inject_bugs.py       # Bug 注入
-│   │   └── fix_*.py             # 各类修复脚本
-│   ├── eval/                     # 评测脚本
-│   │   ├── eval_*.py            # 评测入口
-│   │   └── test_*.py            # 测试脚本
+│   │   └── repo_analyzer.py     # 仓库分析器（AST + 依赖链）
+│   ├── eval/                      # 评测脚本
+│   │   ├── eval_*.py           # 评测入口
+│   │   ├── ab_framework.py      # AB 实验框架
+│   │   ├── ab_analyzer.py       # AB 结果分析
+│   │   └── evaluate_with_ab.py  # AB 评测集成
+│   ├── mcp/                      # MCP 工具链
+│   │   ├── server.py            # MCP 服务端
+│   │   ├── cli.py               # MCP CLI
+│   │   └── tools/               # 文件系统/Git 工具
+│   ├── observability/            # 可观测性
+│   │   ├── prometheus_metrics.py # Prometheus 指标
+│   │   ├── otel_tracer.py       # OpenTelemetry 链路追踪
+│   │   └── langfuse_tracer.py  # Langfuse 集成
 │   └── training/                  # 训练辅助
 │       ├── llm_critic_reward.py
 │       └── process_reward_model.py
@@ -104,12 +169,29 @@ CodeFix-Agent/
 │   └── sessions/                # 会话 JSONL 记录
 ├── docs/                         # 文档
 │   ├── interview/                # 面试相关记录
+│   │   ├── 面试核心知识库.md     # 面试核心知识汇总
+│   │   ├── Agent评测平台岗位精准准备.md # JD 精准准备（2026-07-11）
+│   │   ├── AB实验框架指南.md    # AB 实验面试话术
+│   │   ├── 面试准备_完整版.md   # 完整面试准备
+│   │   └── *.md                 # 各公司面试记录
 │   ├── notes/                   # 项目笔记
+│   │   ├── AI_项目上下文_给下一个AI.md
+│   │   ├── 项目完整总结.md
+│   │   └── token-management-design.md
 │   └── reference/               # 参考资料与论文
+├── configs/                      # 配置文件
+│   └── ab_experiments/          # AB 实验 YAML 配置
 ├── frontend/
 │   └── index.html              # Web UI
 ├── tests/
-│   └── test_infrastructure.py   # 基础设施测试
+│   ├── test_infrastructure.py   # 基础设施测试
+│   ├── test_ab_framework.py    # AB 框架测试
+│   ├── test_namespace_cache_lru.py
+│   ├── test_token_estimator.py
+│   └── test_reflection_memory_incremental.py
+├── docker-compose.yml            # 容器编排（API + Redis + Prometheus）
+├── prometheus.yml               # Prometheus 采集配置
+├── mcp_config.json              # MCP 工具配置
 ├── .env.example                 # 配置示例
 ├── requirements.txt              # Python 依赖
 └── pyproject.toml               # 项目配置

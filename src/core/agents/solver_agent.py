@@ -18,10 +18,15 @@ from __future__ import annotations
 import re
 import ast as py_ast
 import hashlib
+import logging
 from dataclasses import dataclass
 from typing import List, Dict, Optional, Any, Tuple
 
-from base_agent import BaseAgent, AgentProfile, AgentCapability, SharedContext
+from base_agent import BaseAgent, AgentProfile, AgentCapability, SharedContext, MessageType
+
+logger = logging.getLogger(__name__)
+if not logger.handlers:
+    logger.addHandler(logging.NullHandler())
 
 # ==================== CoT Prompt 模板（从 cot_react_agent.py 提取） ====================
 
@@ -194,14 +199,69 @@ class SolverAgent(BaseAgent):
         根据 current_round 决定：
           - round == 0: 首轮生成（注入记忆 + RAG 案例）
           - round > 0: 重试生成（注入审查反馈）
+
+        末了会做一次轻量 A2A 协商：
+          - 若上一轮 Reviewer 拒了，主动问 reviewer 要细粒度 hint
+            （去中心化第一步：solver 不再被动等 Orchestrator 喂反馈）
         """
         context.status = "solving"
 
         # 选择生成策略
         if context.current_round == 0:
-            return self._generate_first_attempt(context)
+            result = self._generate_first_attempt(context)
         else:
-            return self._generate_retry(context)
+            result = self._generate_retry(context)
+
+        # ---- 去中心化 A2A 触点（reviewer 拒了的话，主动追问 hint） ----
+        self._maybe_a2a_ask_reviewer_for_hint(context, result)
+
+        return result
+
+    def _maybe_a2a_ask_reviewer_for_hint(
+        self, context: SharedContext, solver_result: Dict[str, Any],
+    ) -> None:
+        """
+        Solver 完成本轮后，如果上一轮 reviewer 拒了，会主动 A2A 问 reviewer
+        要细粒度的 hint（不是等 Orchestrator 调度）。
+
+        设计：
+          - 只在 round > 0 且 reviewer 给了负面 outcome 时触发
+          - 受 A2A_ALLOWED_ROUTES 监管，失败安全（吞异常）
+          - hint 写到 context.reviewer_output["a2a_hint"]，供下次 retry 使用
+        """
+        try:
+            reviewer_out = context.reviewer_output or {}
+            if reviewer_out.get("outcome") in ("success", None, ""):
+                return
+            if context.current_round <= 0:
+                return
+
+            content = {
+                "task_id": context.task_id,
+                "round": context.current_round,
+                "current_code_len": len(solver_result.get("fixed_code", "")),
+                "asked_hint": (
+                    "Please provide 1-2 line concrete hint for next iteration. "
+                    "We won't change your outcome automatically."
+                ),
+            }
+            resp = self.a2a(
+                to="reviewer",
+                content=content,
+                msg_type=MessageType.REQUEST,
+                related_task_id=context.task_id,
+                context=context,
+            )
+            if resp is not None and isinstance(resp.content, dict):
+                hint = resp.content.get("hint") or resp.content.get("a2a_hint")
+                if hint:
+                    reviewer_out["a2a_hint"] = hint
+                    context.reviewer_output = reviewer_out
+                    context.record_step(
+                        "solver", "a2a_hint_received", str(hint)[:120]
+                    )
+        except Exception as e:  # A2A 失败不影响主流程
+            logger.debug(f"[SolverAgent] a2a hint ask failed: {e}")
 
     # ==================== 首轮生成 ====================
 
@@ -245,6 +305,8 @@ class SolverAgent(BaseAgent):
             "raw_output": raw_output,
             "round": context.current_round,
             "model_used": "small",
+            # 量化指标（改进 B）：记录本轮 token 消耗，供 Orchestrator 汇总
+            "token_stats": self._extract_token_stats(raw_output, model="small"),
         }
 
         context.solver_output = result
@@ -377,6 +439,8 @@ class SolverAgent(BaseAgent):
             "round": context.current_round,
             "model_used": "small",
             "reviewer_status": status,
+            # 量化指标（改进 B）
+            "token_stats": self._extract_token_stats(raw_output, model="small"),
         }
 
         context.solver_output = result
@@ -425,6 +489,15 @@ class SolverAgent(BaseAgent):
             user_prompt += "\n--- PAST SIMILAR BUG LESSONS ---\n"
             for i, m in enumerate(l2[:2], 1):
                 user_prompt += f"Lesson {i}: {m.get('failure_reason', '')[:100]}\n"
+
+        # P1-3: 注入 CallGraph 溯源建议（来自 Reviewer 的 compile_error 溯源）
+        callgraph_suggestion = (context.reviewer_output or {}).get(
+            "callgraph_suggestion", ""
+        )
+        if callgraph_suggestion:
+            user_prompt += (
+                f"\n--- CALLGRAPH ANALYSIS ---\n{callgraph_suggestion}\n"
+            )
 
         user_prompt += "\nFix the bug. Follow the required format."
         return user_prompt
@@ -541,3 +614,57 @@ class SolverAgent(BaseAgent):
     def get_symbols(self, task_id: str) -> List[str]:
         """获取之前 Pre-Search 的符号列表"""
         return self._symbol_cache.get(task_id, [])
+
+    # ==================== 量化指标（改进 B）====================
+
+    def _extract_token_stats(
+        self,
+        raw_output: str,
+        model: str = "small",
+    ) -> Dict[str, Any]:
+        """
+        从 LLM 输出中估算 token 消耗（改进 B）。
+
+        策略：
+          - 若 raw_output 包含 usage 信息（如 OpenAI 格式），直接解析
+          - 否则：prompt_tokens 用输入长度估算，completion_tokens 用输出长度估算
+          - 这套估算在小模型场景下误差可接受（用于统计趋势，不用于计费）
+
+        对应 Globex 的"量化指标统计层"：每个任务精确统计 compute 成本，
+        面试时可以讲"我知道每轮小模型消耗多少 token，对比大模型有数量级差异"。
+        """
+        # 优先从 raw_output 中解析结构化 usage（OpenAI 兼容格式）
+        import re, json
+        usage_match = re.search(
+            r'["\']usage["\']\s*:\s*\{[^}]+\}',
+            raw_output,
+            re.DOTALL,
+        )
+        if usage_match:
+            try:
+                usage = json.loads(f"{{{usage_match.group(0)}}}")
+                return {
+                    "prompt_tokens": usage.get("prompt_tokens", 0),
+                    "completion_tokens": usage.get("completion_tokens", 0),
+                    "total_tokens": usage.get("total_tokens", 0),
+                    "model": model,
+                }
+            except Exception:
+                pass
+
+        # 降级：基于文本长度估算（英文 ~4 char/token, CJK ~1.6 char/token）
+        output_chars = len(raw_output)
+        cjk_chars = sum(1 for c in raw_output if "\u4e00" <= c <= "\u9fff")
+        non_cjk = output_chars - cjk_chars
+        estimated_completion = int(cjk_chars * 1.6 + non_cjk / 4)
+
+        # prompt_tokens 保守估算：小模型 CoT 场景输入一般 500-2000 tokens
+        estimated_prompt = estimated_completion * 3  # 经验比例
+
+        return {
+            "prompt_tokens": estimated_prompt,
+            "completion_tokens": estimated_completion,
+            "total_tokens": estimated_prompt + estimated_completion,
+            "model": model,
+            "estimated": True,
+        }

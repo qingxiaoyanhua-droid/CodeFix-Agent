@@ -9,11 +9,17 @@ from __future__ import annotations
 
 import os
 import re
+import json
+import shutil
+import subprocess
 import logging
+from fnmatch import fnmatch
 from pathlib import Path
-from typing import Optional
+from typing import Optional, List
 
 logger = logging.getLogger(__name__)
+
+_SKIP_DIRS = {".git", ".hg", ".svn", "node_modules", "dist", "build", "__pycache__", ".venv", "venv"}
 
 # ==================== 文件操作工具 ====================
 
@@ -131,6 +137,234 @@ def list_directory(
         return {"success": False, "error": "Permission denied", "items": []}
     except Exception as e:
         return {"success": False, "error": str(e), "items": []}
+
+
+def glob_files(
+    root_path: str,
+    pattern: str = "**/*",
+    max_results: int = 200,
+    include_hidden: bool = False,
+) -> dict:
+    """Find repository files by glob pattern without invoking a shell."""
+    try:
+        root = Path(root_path).resolve()
+        if not root.is_dir():
+            return {"success": False, "error": f"Not a directory: {root_path}", "files": []}
+
+        files = []
+        for path in root.glob(pattern):
+            if not path.is_file():
+                continue
+            relative = path.relative_to(root)
+            if any(part in _SKIP_DIRS for part in relative.parts):
+                continue
+            if not include_hidden and any(part.startswith(".") for part in relative.parts):
+                continue
+            files.append({
+                "path": str(path.resolve()),
+                "relative_path": relative.as_posix(),
+                "size_bytes": path.stat().st_size,
+            })
+            if len(files) >= max(1, max_results):
+                break
+
+        return {
+            "success": True,
+            "root_path": str(root),
+            "pattern": pattern,
+            "files": files,
+            "total_files": len(files),
+            "truncated": len(files) >= max(1, max_results),
+        }
+    except (OSError, ValueError) as e:
+        return {"success": False, "error": str(e), "files": []}
+
+
+def _matches_globs(relative_path: str, include_globs: List[str]) -> bool:
+    return not include_globs or any(fnmatch(relative_path, item) for item in include_globs)
+
+
+def search_code(
+    root_path: str,
+    pattern: str,
+    include_globs: Optional[List[str]] = None,
+    case_sensitive: bool = False,
+    regex: bool = True,
+    context_lines: int = 2,
+    max_matches: int = 100,
+) -> dict:
+    """Search text across a repository, preferring ripgrep with a Python fallback."""
+    root = Path(root_path).resolve()
+    if not root.is_dir():
+        return {"success": False, "error": f"Not a directory: {root_path}", "matches": []}
+    if not pattern:
+        return {"success": False, "error": "pattern must not be empty", "matches": []}
+
+    globs = include_globs or []
+    rg_path = shutil.which("rg")
+    if rg_path:
+        args = [rg_path, "--json", "--line-number", "--color", "never"]
+        if not case_sensitive:
+            args.append("--ignore-case")
+        if not regex:
+            args.append("--fixed-strings")
+        for item in globs:
+            args.extend(["--glob", item])
+        for skipped in sorted(_SKIP_DIRS):
+            args.extend(["--glob", f"!{skipped}/**"])
+        args.extend([pattern, str(root)])
+        try:
+            completed = subprocess.run(
+                args,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=20,
+                check=False,
+            )
+            matches = []
+            for raw_line in completed.stdout.splitlines():
+                try:
+                    event = json.loads(raw_line)
+                except json.JSONDecodeError:
+                    continue
+                if event.get("type") != "match":
+                    continue
+                data = event["data"]
+                absolute = Path(data["path"]["text"]).resolve()
+                submatches = data.get("submatches") or []
+                matches.append({
+                    "path": str(absolute),
+                    "relative_path": absolute.relative_to(root).as_posix(),
+                    "line_number": data.get("line_number"),
+                    "line_content": data.get("lines", {}).get("text", "").rstrip("\r\n"),
+                    "match_start": submatches[0].get("start") if submatches else None,
+                    "match_end": submatches[0].get("end") if submatches else None,
+                })
+                if len(matches) >= max(1, max_matches):
+                    break
+            return {
+                "success": completed.returncode in (0, 1),
+                "engine": "ripgrep",
+                "root_path": str(root),
+                "matches": matches,
+                "total_matches": len(matches),
+                "truncated": len(matches) >= max(1, max_matches),
+                "error": completed.stderr.strip() if completed.returncode not in (0, 1) else "",
+            }
+        except (OSError, subprocess.TimeoutExpired) as e:
+            logger.warning(f"ripgrep search failed, using Python fallback: {e}")
+
+    flags = 0 if case_sensitive else re.IGNORECASE
+    try:
+        compiled = re.compile(pattern if regex else re.escape(pattern), flags)
+    except re.error as e:
+        return {"success": False, "error": f"Invalid regex: {e}", "matches": []}
+
+    matches = []
+    for path in root.rglob("*"):
+        if not path.is_file():
+            continue
+        relative = path.relative_to(root)
+        relative_text = relative.as_posix()
+        if any(part in _SKIP_DIRS for part in relative.parts) or not _matches_globs(relative_text, globs):
+            continue
+        try:
+            lines = path.read_text(encoding="utf-8").splitlines()
+        except (UnicodeDecodeError, OSError):
+            continue
+        for line_number, line in enumerate(lines, 1):
+            found = compiled.search(line)
+            if not found:
+                continue
+            start = max(0, line_number - context_lines - 1)
+            end = min(len(lines), line_number + context_lines)
+            matches.append({
+                "path": str(path.resolve()),
+                "relative_path": relative_text,
+                "line_number": line_number,
+                "line_content": line,
+                "context": "\n".join(lines[start:end]),
+                "match_start": found.start(),
+                "match_end": found.end(),
+            })
+            if len(matches) >= max(1, max_matches):
+                return {
+                    "success": True, "engine": "python", "root_path": str(root),
+                    "matches": matches, "total_matches": len(matches), "truncated": True,
+                }
+    return {
+        "success": True,
+        "engine": "python",
+        "root_path": str(root),
+        "matches": matches,
+        "total_matches": len(matches),
+        "truncated": False,
+    }
+
+
+def build_progressive_context(
+    root_path: str,
+    query: str,
+    level: int = 1,
+    include_globs: Optional[List[str]] = None,
+    token_budget: int = 8000,
+) -> dict:
+    """Build a bounded context package that expands after failed attempts."""
+    level = min(3, max(1, int(level)))
+    match_limits = {1: 5, 2: 12, 3: 24}
+    context_lines = {1: 3, 2: 8, 3: 16}
+    result = search_code(
+        root_path=root_path,
+        pattern=query,
+        include_globs=include_globs,
+        case_sensitive=False,
+        regex=False,
+        context_lines=context_lines[level],
+        max_matches=match_limits[level],
+    )
+    if not result.get("success"):
+        return result
+
+    remaining_chars = max(1000, token_budget * 4)
+    excerpts = []
+    seen = set()
+    for match in result.get("matches", []):
+        key = (match.get("relative_path"), match.get("line_number"))
+        if key in seen or remaining_chars <= 0:
+            continue
+        seen.add(key)
+        context = match.get("context")
+        if not context and match.get("path") and match.get("line_number"):
+            try:
+                lines = Path(match["path"]).read_text(encoding="utf-8").splitlines()
+                line_index = max(0, int(match["line_number"]) - 1)
+                radius = context_lines[level]
+                context = "\n".join(lines[max(0, line_index - radius):line_index + radius + 1])
+            except (OSError, UnicodeDecodeError, ValueError):
+                context = None
+        context = context or match.get("line_content", "")
+        excerpt = context[:remaining_chars]
+        excerpts.append({
+            "path": match.get("path"),
+            "relative_path": match.get("relative_path"),
+            "line_number": match.get("line_number"),
+            "content": excerpt,
+        })
+        remaining_chars -= len(excerpt)
+
+    return {
+        "success": True,
+        "level": level,
+        "query": query,
+        "engine": result.get("engine"),
+        "token_budget": token_budget,
+        "estimated_tokens": sum(len(item["content"]) for item in excerpts) // 4,
+        "excerpts": excerpts,
+        "source_matches": result.get("total_matches", 0),
+        "truncated": result.get("truncated", False) or remaining_chars <= 0,
+    }
 
 
 def search_in_file(

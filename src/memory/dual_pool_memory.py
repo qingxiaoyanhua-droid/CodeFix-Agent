@@ -22,6 +22,34 @@ import numpy as np
 from enterprise_rag_pipeline import CodeRepairRAGPipeline
 
 
+# ==================== 价值分层枚举 ====================
+
+class MemoryTier:
+    """
+    记忆价值 3 档分级：
+      - HIGH: 高价值（成功 SOP + 关键反思）→ 全量结构化，热存储
+      - MID:  中价值（一般经验）→ 摘要保留，温存储
+      - LOW:  低价值（噪音/低质量）→ 归档冷存储，按需检索
+    """
+    HIGH = "high"
+    MID = "mid"
+    LOW = "low"
+
+
+def classify_tier(quality_score: float, hit_count: int = 0) -> str:
+    """
+    根据质量分和命中率自动分级
+      - quality_score >= 0.7 且 hit_count >= 2 → HIGH
+      - quality_score >= 0.4 → MID
+      - 其余 → LOW
+    """
+    if quality_score >= 0.7 and hit_count >= 2:
+        return MemoryTier.HIGH
+    if quality_score >= 0.4:
+        return MemoryTier.MID
+    return MemoryTier.LOW
+
+
 # ==================== 记忆碎片数据结构 ====================
 
 @dataclass
@@ -52,6 +80,9 @@ class MemoryPiece:
     source: str  # "successful_fix" / "generated_candidate" / "manual"
     agent_pool: str  # "E-pool" / "X-pool"
     stage_pool: str  # "L1" / "L2" / "L3" / "L4" (对应 CoT 4步)
+
+    # 价值分层（新增）
+    tier: str = "mid"  # "high" / "mid" / "low"
 
     # 权重（由路由器维护）
     weight: float = 1.0

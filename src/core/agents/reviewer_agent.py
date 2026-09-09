@@ -21,11 +21,22 @@ import time
 import hashlib
 import subprocess
 import ast
+import logging
 from dataclasses import dataclass, field
 from typing import List, Dict, Optional, Any
 
-from base_agent import BaseAgent, AgentProfile, AgentCapability, SharedContext
+from base_agent import BaseAgent, AgentProfile, AgentCapability, SharedContext, MessageType
 from sandbox.shell_sandbox import ShellSandbox, TestRunner
+from reviewer_feedback import (
+    ReviewerFeedback,
+    ReviewStatus,
+    ActionType,
+    BugReport as FeedbackBugReport,
+)
+
+logger = logging.getLogger(__name__)
+if not logger.handlers:
+    logger.addHandler(logging.NullHandler())
 
 
 # ==================== 7 维度 Bug 检测 ====================
@@ -340,6 +351,20 @@ class ReviewerAgent(BaseAgent):
 
         review_time_ms = (time.time() - t0) * 1000
 
+        # 构建结构化 ReviewerFeedback
+        reviewer_feedback = self._build_feedback(
+            outcome=outcome,
+            compile_result=compile_result,
+            test_result=test_result,
+            ruff_passed=ruff_passed,
+            ruff_issues=ruff_issues,
+            bug_reports=bug_reports,
+            quality_score=quality_score,
+            nudge_triggered=nudge_triggered,
+            nudge_message=nudge_message,
+            review_time_ms=review_time_ms,
+        )
+
         review_result = ReviewResult(
             compile_success=compile_result["success"],
             compile_error=compile_result.get("error"),
@@ -355,34 +380,57 @@ class ReviewerAgent(BaseAgent):
             review_time_ms=review_time_ms,
         )
 
-        # 写入 SharedContext
-        context.reviewer_output = {
-            "compile_success": compile_result["success"],
-            "compile_error": compile_result.get("error"),
-            "test_passed": test_result["passed"],
-            "test_error": test_result.get("error"),
-            "ruff_passed": ruff_passed,
-            "ruff_issues": ruff_issues,
-            "bug_reports": [
-                {"dimension": r.dimension, "severity": r.severity,
-                 "description": r.description, "suggestion": r.suggestion}
-                for r in bug_reports
-            ],
-            "outcome": outcome,
-            "quality_score": quality_score,
-            "nudge_triggered": nudge_triggered,
-            "nudge_message": nudge_message,
-            "review_time_ms": review_time_ms,
-        }
+        # 写入 SharedContext（保持兼容字典，供现有 Orchestrator/Agent 读取）
+        context.reviewer_output = reviewer_feedback.to_dict()
+
+        # ---- 去中心化 A2A 触点 ----
+        # Reviewer 拒绝时，主动通知 memory 写入教训（不等 Orchestrator 调度）
+        if outcome != "success":
+            self._maybe_a2a_notify_memory_for_lesson(
+                context=context,
+                reviewer_feedback=reviewer_feedback,
+                outcome=outcome,
+            )
 
         return {
             "status": "ok",
+            "feedback": reviewer_feedback,
             "review_result": review_result,
             "quality_score": quality_score,
             "outcome": outcome,
             "nudge_triggered": nudge_triggered,
             "nudge_message": nudge_message,
         }
+
+    def _maybe_a2a_notify_memory_for_lesson(
+        self,
+        context: SharedContext,
+        reviewer_feedback: Any,
+        outcome: str,
+    ) -> None:
+        """
+        Reviewer 拒绝时，主动 A2A 通知 memory_agent 把这条教训写入 X-pool。
+        （去中心化第一步：reviewer 不再被动等 Orchestrator 触发 memory_write 阶段）
+        """
+        try:
+            content = {
+                "task_id": context.task_id,
+                "round": context.current_round,
+                "outcome": outcome,
+                "quality_score": getattr(reviewer_feedback, "quality_score", 0.0),
+                "errors": getattr(reviewer_feedback, "errors", [])[:3],
+                "lint": getattr(reviewer_feedback, "lint_issues", [])[:3],
+                "request": "write_x_pool_lesson",
+            }
+            self.a2a(
+                to="memory",
+                content=content,
+                msg_type=MessageType.ALERT,  # 用 ALERT：表示"需要立即处理"
+                related_task_id=context.task_id,
+                context=context,
+            )
+        except Exception as e:
+            logger.debug(f"[ReviewerAgent] a2a notify memory failed: {e}")
 
     # ==================== 编译验证 ====================
 
@@ -529,6 +577,115 @@ class ReviewerAgent(BaseAgent):
         if quality_score >= 0.85:
             return "success"
         return "partial"
+
+    # ==================== 结构化反馈构建 ====================
+
+    # severity 排序权重（数值越小越严重）
+    _SEVERITY_RANK = {"critical": 0, "high": 1, "medium": 2, "low": 3}
+
+    def _map_outcome_to_status(self, outcome: str) -> ReviewStatus:
+        """
+        将旧的 outcome 字符串映射到 ReviewStatus 枚举。
+
+        映射规则：
+          - "success"        → CORRECT
+          - "partial"        → OPTIMIZATION_ONLY（默认按小问题对待）
+          - "failed"         → BUG_DETECTED
+          - "critical_bug"   → BUG_DETECTED
+          - 其余             → UNKNOWN
+        """
+        mapping = {
+            "success": ReviewStatus.CORRECT,
+            "partial": ReviewStatus.OPTIMIZATION_ONLY,
+            "failed": ReviewStatus.BUG_DETECTED,
+            "critical_bug": ReviewStatus.BUG_DETECTED,
+        }
+        return mapping.get(outcome, ReviewStatus.UNKNOWN)
+
+    def _derive_action_required(
+        self,
+        outcome: str,
+        quality_score: float,
+        bug_reports: List[BugReport],
+    ) -> ActionType:
+        """
+        根据 outcome + quality_score 决定下一步动作。
+        规则：
+          - outcome == "success"                                 → DONE
+          - outcome == "partial" and quality_score >= 0.85      → DONE
+          - outcome == "partial"                                 → RETRY
+          - outcome == "failed" or "critical_bug"               → RETRY
+        """
+        if outcome == "success":
+            return ActionType.DONE
+        if outcome == "partial":
+            if quality_score >= 0.85:
+                return ActionType.DONE
+            return ActionType.RETRY
+        if outcome in ("failed", "critical_bug"):
+            return ActionType.RETRY
+        return ActionType.CONTINUE
+
+    def _extract_top_hint(self, bug_reports: List[BugReport]) -> str:
+        """从 bug_reports 中提取最高 severity 的 suggestion 作为 hint。"""
+        if not bug_reports:
+            return ""
+
+        def rank(b: BugReport) -> int:
+            return self._SEVERITY_RANK.get(b.severity, 99)
+
+        top = min(bug_reports, key=rank)
+        return top.suggestion or top.description or ""
+
+    def _build_feedback(
+        self,
+        outcome: str,
+        compile_result: Dict,
+        test_result: Dict,
+        ruff_passed: bool,
+        ruff_issues: List[Dict],
+        bug_reports: List[BugReport],
+        quality_score: float,
+        nudge_triggered: bool,
+        nudge_message: str,
+        review_time_ms: float,
+    ) -> ReviewerFeedback:
+        """
+        构建结构化 ReviewerFeedback。
+
+        - 状态枚举由 outcome 推导
+        - 动作由 outcome + quality_score 推导
+        - hint 来自最高 severity 的 bug suggestion
+        - 其余字段透传（保证 to_dict() 输出完整）
+        """
+        status = self._map_outcome_to_status(outcome)
+        action_required = self._derive_action_required(outcome, quality_score, bug_reports)
+        hint = self._extract_top_hint(bug_reports)
+
+        return ReviewerFeedback(
+            status=status,
+            action_required=action_required,
+            hint=hint,
+            bug_reports=[
+                FeedbackBugReport(
+                    dimension=r.dimension,
+                    severity=r.severity,
+                    description=r.description,
+                    suggestion=r.suggestion,
+                )
+                for r in bug_reports
+            ],
+            quality_score=quality_score,
+            compile_success=compile_result.get("success", False),
+            compile_error=compile_result.get("error"),
+            test_passed=test_result.get("passed", False),
+            test_error=test_result.get("error"),
+            ruff_passed=ruff_passed,
+            ruff_issues=ruff_issues,
+            nudge_triggered=nudge_triggered,
+            nudge_message=nudge_message,
+            review_time_ms=review_time_ms,
+        )
 
     # ==================== Test-File Guard Rail ====================
 

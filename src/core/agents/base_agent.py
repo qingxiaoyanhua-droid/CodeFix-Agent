@@ -122,13 +122,21 @@ class SharedContext:
     # 执行状态
     current_round: int = 0
     max_rounds: int = 3
-    status: str = "init"  # init | planning | solving | reviewing | memory | done | failed
+    status: str = "init"  # init | planning | solving | reviewing | memory | done | failed | suspended
 
     # 轨迹（用于GRPO 训练数据收集）
     trajectory: List[Dict] = field(default_factory=list)
 
     # 协作追踪（所有路由的消息）
     message_history: List[AgentMessage] = field(default_factory=list)
+
+    # 状态管理器引用（由 Orchestrator 注入，便于 Agent 查询/写入状态）
+    state_manager: Optional[Any] = None
+
+    # 暂停/断点相关字段（P0-2：用于 SUSPENDED 状态）
+    suspended_reason: str = ""
+    suspended_at: float = 0.0
+    checkpoint_id: str = ""
 
     def record_step(self, agent: str, action: str, result: Any):
         self.trajectory.append({
@@ -148,11 +156,30 @@ class SharedContext:
 # ==================== A2A 路由权限 ====================
 
 # 允许的 A2A 通信路径（supervisor 监管下的最小集合）
+# 注：去中心化阶段保留 Orchestrator 的兜底路由，
+# 但新增 Agent 自发协商路径（solver/reviewer/memory 之间相互通告）。
 A2A_ALLOWED_ROUTES: Set[tuple[str, str]] = {
+    # ---- Orchestrator 驱动的传统路径 ----
     # solver -> memory: memory query / result
     ("solver", "memory"),
     # reviewer -> solver: review feedback / response or ack
     ("reviewer", "solver"),
+    # orchestrator <-> human: high-risk approval flow (P1-2)
+    ("orchestrator", "human"),
+    ("human", "orchestrator"),
+    # agents -> orchestrator: escalation / status reporting
+    ("solver", "orchestrator"),
+    ("reviewer", "orchestrator"),
+
+    # ---- 去中心化新路径（Agent 自发协商，去掉中心调度） ----
+    # solver 失败时直接问 reviewer 要细粒度反馈
+    ("solver", "reviewer"),
+    # reviewer 拒绝时主动通知 memory 写入教训
+    ("reviewer", "memory"),
+    # memory 发现有相关 SOP，主动推送给 solver
+    ("memory", "solver"),
+    # memory 反馈 reviewer（供其校验时参考历史模式）
+    ("memory", "reviewer"),
 }
 
 
@@ -240,10 +267,40 @@ class BaseAgent(ABC):
     Agent 之间通过 A2ARouter 路由消息，不直接 call each other.
     """
 
-    def __init__(self, name: str, profile: AgentProfile):
+    def __init__(self, name: str, profile: AgentProfile,
+                 router: Optional["A2ARouter"] = None):
         self.name = name
         self.profile = profile
+        self.router = router          # A2A 路由（可选注入；None 表示沿用 Orchestrator 模式）
         self._pending_messages: List[AgentMessage] = []
+
+    def attach_router(self, router: "A2ARouter") -> None:
+        """延迟注入 router（在 Orchestrator 构造完之后再挂上）。"""
+        self.router = router
+
+    def a2a(self, to: str, content: Dict[str, Any],
+            msg_type: MessageType = MessageType.REQUEST,
+            related_task_id: str = "",
+            context: Optional["SharedContext"] = None) -> Optional[AgentMessage]:
+        """
+        Agent 主动发消息给另一个 Agent（A2A 第一人称入口）。
+
+        与直接调用 sender 不同：
+          - 受 A2A_ALLOWED_ROUTES 白名单约束（supervisor 监管）
+          - 由 A2ARouter.route() 统一注入 message_history
+          - 失败/无路由时不抛异常，返回 None
+
+        用于让 Agent 摆脱 Orchestrator 中心调度，自主协商。
+        """
+        if self.router is None:
+            logger.debug(f"[{self.name}] a2a() called but no router attached; skip")
+            return None
+        msg = self.send_message(
+            to=to, content=content,
+            msg_type=msg_type,
+            related_task_id=related_task_id,
+        )
+        return self.router.route(msg, context)
 
     @abstractmethod
     def run(self, context: SharedContext) -> Dict[str, Any]:

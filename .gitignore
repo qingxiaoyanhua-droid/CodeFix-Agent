@@ -28,3 +28,11 @@ Thumbs.db
 
 # Dataset
 datasets/
+
+# Build artifacts
+build/
+*.exe
+
+# Session logs
+logs/sessions/
+codex-session-*.md

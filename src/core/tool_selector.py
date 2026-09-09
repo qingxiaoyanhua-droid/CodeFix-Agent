@@ -32,6 +32,11 @@ from typing import List, Dict, Optional, Any, Callable, Tuple
 from enum import Enum
 import logging
 
+try:
+    from .agent_process_metrics import AgentProcessMetrics
+except ImportError:
+    from agent_process_metrics import AgentProcessMetrics
+
 logger = logging.getLogger(__name__)
 
 
@@ -491,6 +496,24 @@ class ToolSelector:
         self.registry = ToolRegistry()
         self.router = ConditionalRouter(self.registry)
         self._execution_count: Dict[str, int] = {}
+        self.process_metrics = AgentProcessMetrics()
+
+    def _record_result(
+        self,
+        result: ToolResult,
+        inputs: Dict[str, Any],
+        invalid: bool = False,
+    ) -> ToolResult:
+        self.process_metrics.record_tool_call(
+            tool_name=result.tool_name,
+            success=result.success,
+            latency_ms=result.latency_ms,
+            tokens_used=result.tokens_used,
+            arguments=inputs,
+            invalid=invalid,
+            error=result.error or "",
+        )
+        return result
 
     # ==================== 注册 ====================
 
@@ -544,19 +567,19 @@ class ToolSelector:
             ToolResult
         """
         if tool_name is None:
-            return ToolResult(
+            return self._record_result(ToolResult(
                 tool_name="None",
                 success=False,
                 error="No tool selected (loop detected or task complete)",
-            )
+            ), inputs, invalid=True)
 
         tool_def = self.registry.get(tool_name)
         if not tool_def:
-            return ToolResult(
+            return self._record_result(ToolResult(
                 tool_name=tool_name,
                 success=False,
                 error=f"Tool '{tool_name}' not found in registry",
-            )
+            ), inputs, invalid=True)
 
         # 更新执行计数
         self._execution_count[tool_name] = self._execution_count.get(tool_name, 0) + 1
@@ -566,30 +589,30 @@ class ToolSelector:
         try:
             if tool_def.func:
                 result = tool_def.func(**inputs)
-                return ToolResult(
+                return self._record_result(ToolResult(
                     tool_name=tool_name,
                     success=True,
                     result=result,
                     latency_ms=(time.time() - start_time) * 1000,
                     confidence=1.0,
-                )
+                ), inputs)
             else:
                 # 无实现函数（工具定义存在但未注入）
-                return ToolResult(
+                return self._record_result(ToolResult(
                     tool_name=tool_name,
                     success=False,
                     error=f"Tool '{tool_name}' registered but no implementation function provided",
                     should_retry=False,
-                )
+                ), inputs, invalid=True)
         except Exception as e:
-            return ToolResult(
+            return self._record_result(ToolResult(
                 tool_name=tool_name,
                 success=False,
                 error=str(e),
                 latency_ms=(time.time() - start_time) * 1000,
                 should_retry=True,
                 fallback_tool=self.router.select_fallback(tool_name, str(e), state)[0],
-            )
+            ), inputs)
 
     # ==================== 工具信息 ====================
 
@@ -608,4 +631,5 @@ class ToolSelector:
                 cat.value: len(self.registry.list_by_category(cat))
                 for cat in ToolCategory
             },
+            "process_metrics": self.process_metrics.summary(),
         }

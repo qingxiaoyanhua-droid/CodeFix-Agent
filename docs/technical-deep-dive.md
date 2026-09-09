@@ -4,6 +4,66 @@
 
 ---
 
+## 0. 架构对比：CrewAI vs 本项目
+
+### 核心结论：不是 CrewAI，是借鉴其思想后深度定制的专用系统
+
+本项目和 CrewAI 在"多 Agent 协作"维度上相似，但**架构理念完全不同**。CrewAI 是一个通用框架，强调 agent 自治和动态 delegate；本项目是面向代码修复的确定性流水线，强调可预测性和客观验证。
+
+### 四维对比
+
+| 维度 | CrewAI | 本项目 |
+|------|--------|--------|
+| **编排层** | Flow（事件驱动 + 状态机） | MultiAgentOrchestrator（确定性三阶段循环） |
+| **团队容器** | Crew（可动态增减 agent） | 无等效，整个 Orchestrator 就是硬编码流水线 |
+| **Agent 性质** | 角色驱动（role/goal/backstory） | 工具驱动（功能边界清晰，无自然语言角色） |
+| **执行模式** | sequential / hierarchical / parallel | 固定：Memory → Solve → Review → [重试?] |
+| **失败处理** | agent 自治决定是否 delegate | Orchestrator 根据 ReviewStatus 枚举路由 |
+| **记忆系统** | ChromaDB/SQLite（通用语义） | DualPoolMemory（E-pool/L3 失败教训 + 成功 SOP） |
+| **验证机制** | agent 自行判断 | 编译器报错 + 测试用例（ground truth，非 agent 主观） |
+| **Checkpoint** | 支持 | SessionManager（崩溃恢复 + 轨迹持久化） |
+
+### 三个本质差异
+
+**1. 声明式 vs 命令式**
+
+CrewAI：你声明 `crew.kickoff()`，框架内部决定怎么调度 agent。本项目的 Orchestrator 硬编码了执行顺序：
+
+```
+MemoryAgent → SolverAgent → ReviewerAgent → [ReviewStatus.BUG_DETECTED? → 重试 : done]
+```
+
+这不是"框架替你决策"，而是**确定性流水线**——在代码修复场景下，确定性比自治更重要。
+
+**2. 角色驱动 vs 工具驱动**
+
+CrewAI 的 Agent 由自然语言角色定义（"你是高级研究员"），行为靠 prompt 引导。
+
+本项目的 Agent 由**代码边界 + 编译器反馈**驱动：
+- SolverAgent：给定 buggy_code + bug_desc + RAG，输出 fixed_code
+- ReviewerAgent：给定 fixed_code，输出 ReviewStatus（枚举，非自然语言）
+- Orchestrator：根据 ReviewStatus 枚举值决定下一跳，不依赖 agent 自己猜
+
+**3. Agent 自治 vs 确定性状态机**
+
+CrewAI 的 agent 发现任务太难 → `allow_delegation=True` → 自己决定 delegate 给谁。本项目 reviewer 返回的不是自然语言，而是 `ReviewStatus.CORRECT / BUG_DETECTED`，这个状态直接决定 Orchestrator 的下一跳。
+
+相当于把 CrewAI 的"agent 自治决策"替换成了**确定性状态机**。
+
+### 为什么这样设计？
+
+代码修复是**客观可验证**的领域：编译器报错是 ground truth，测试用例通过与否是 ground truth，不需要 agent 自己猜"我觉得这个修复可能有问题"。
+
+如果用 CrewAI 的思路，让 agent 自己判断要不要重试，agent 的判断本身可能出错（幻觉）。但用 ReviewStatus 枚举 + 编译器/测试框架的结果，决策依据是客观的，agent 的主观判断只负责提供 hint，不负责决定是否通过。
+
+### 面试话术
+
+> "不是 CrewAI。CrewAI 是一个通用多 Agent 框架，强调 agent 自治和动态 delegate。我的系统是面向代码修复场景的专用流水线，借鉴了 CrewAI 的多 Agent 协作思想，但把 agent 的自治决策替换成了确定性状态机——因为代码修复是一个客观可验证的领域，编译器报错和测试结果是 ground truth，不需要 agent 自己猜。
+>
+> CrewAI 的 Agent 是角色驱动的（role/goal/backstory），我的 Agent 是工具驱动的，每个 agent 有明确的功能边界和输入输出 schema。CrewAI 的失败处理靠 agent 自己决定要不要重试，我的失败处理靠 ReviewerAgent 返回的 ReviewStatus 枚举，Orchestrator 根据枚举值路由到下一跳，决策依据是客观的，不是 agent 主观判断。"
+
+---
+
 ## 1. 核心问题：AI 自动代码修复的系统瓶颈在哪？
 
 当我们想让 LLM 自动修 bug 时，业界最常见的方案是"让模型多试几次"。但简单循环有以下问题：

@@ -80,6 +80,7 @@ from cot_react_agent import (
     Reflection, Skill, SessionStore,
 )
 from enhanced_agent import BugFixRetriever
+from eval.badcase_registry import BadcaseRegistry, BadcaseFlightLoop, build_attempt_history
 
 # ==================== Logging ====================
 
@@ -614,6 +615,13 @@ class OllamaModel:
 
     def __call__(self, prompt: str, system_prompt: str = "",
                  max_new_tokens: int = 512, temperature: float = 0.7) -> str:
+        """
+        调用 Ollama API。P1-04 fix：
+        - 区分「Ollama 不可用（网络/服务异常）」与「生成为空」
+        - 不可用 → 抛出 OllamaUnavailableError，上层可重试或 fallback
+        - 生成为空 → 重试 1-2 次后仍空 → 抛出 EmptyGenerationError
+        - 不再静默返回空字符串
+        """
         payload = {
             "model": self.model_name,
             "messages": [
@@ -627,17 +635,55 @@ class OllamaModel:
                 "num_predict": max_new_tokens,
             }
         }
+
+        _last_error: Optional[Exception] = None
+        for attempt in range(2):  # 最多 2 次尝试
+            try:
+                resp = requests.post(
+                    f"{self.base_url}/api/chat",
+                    json=payload,
+                    timeout=self.timeout,
+                )
+                resp.raise_for_status()
+                content = resp.json()["message"]["content"]
+                if content and content.strip():
+                    return content
+                # 生成为空，重试一次
+                _last_error = ValueError(f"Empty response from Ollama (attempt {attempt+1})")
+                if attempt == 0:
+                    logger.warning(f"[OllamaModel] Empty response, retrying (attempt 2/2)")
+                    continue
+                else:
+                    raise EmptyGenerationError(
+                        f"Ollama generated empty content after 2 attempts. "
+                        f"Prompt length={len(prompt)}, max_new_tokens={max_new_tokens}"
+                    )
+            except (requests.ConnectionError, requests.Timeout,
+                    requests.HTTPError) as e:
+                # 网络 / 服务不可用 → 不重试，交给调用方（orchestrator 重试 + 熔断兜底）
+                logger.error(f"[OllamaModel] Unavailable (attempt {attempt+1}): {e}")
+                _last_error = e
+                break
+            except EmptyGenerationError:
+                raise
+            except Exception as e:
+                logger.error(f"[OllamaModel] Unexpected error: {e}")
+                _last_error = e
+                break
+
+        # 所有尝试均失败
+        raise OllamaUnavailableError(
+            f"Ollama unavailable after 2 attempts: {_last_error}",
+            cause=_last_error,
+        )
+
+
+        # P0-03: 结构化异常（避免 api_server 无法 import 时缺少异常类型）
         try:
-            resp = requests.post(
-                f"{self.base_url}/api/chat",
-                json=payload,
-                timeout=self.timeout,
-            )
-            resp.raise_for_status()
-            return resp.json()["message"]["content"]
-        except Exception as e:
-            logger.error(f"Ollama API error: {e}")
-            return ""
+            from src.core.resilience import OllamaUnavailableError, EmptyGenerationError
+        except ImportError:
+            OllamaUnavailableError = Exception
+            EmptyGenerationError = Exception
 
 
 class ServerModel:
@@ -768,6 +814,10 @@ class AppState:
             on_evict=_on_evict,
         )
         self._embedding_model_name: str = "all-MiniLM-L6-v2"
+
+        # Badcase 全生命周期管理（飞轮核心）
+        self.badcase_registry = None  # 初始化在 main()
+        self.badcase_flight_loop = None  # 初始化在 main()
 
     def _get_or_create_memory_for_namespace(
         self,
@@ -1011,9 +1061,6 @@ _prometheus_metrics: Optional["PrometheusMetrics"] = None
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Startup: initialize OTEL tracer + Prometheus metrics. Shutdown: flush and save."""
-    global _otel_tracer, _prometheus_metrics
-
     logger.info("Starting CodeFix API Server ...")
 
     # ---- Initialize OTEL tracer ----
@@ -1290,6 +1337,23 @@ def fix_bug(req: FixRequest, key_info: dict = Depends(rate_check)):
                         "x_pool_hit": False,
                         "memory_namespace": effective_ns,
                     }
+                )
+
+            # ---- BadcaseFlightLoop: 失败自动登记 ----
+            # 不管大模型还是小模型，max_iterations 耗尽后就是失败
+            if state.badcase_flight_loop and not success:
+                state.badcase_flight_loop.on_failure(
+                    buggy_code=req.buggy_code,
+                    bug_description=req.bug_description,
+                    model_output=result.fixed_code or "",
+                    error_type=_classify_error(result, req.test_cases),
+                    attempt_history=build_attempt_history(result),
+                )
+            elif state.badcase_flight_loop and success:
+                state.badcase_flight_loop.on_fix_success(
+                    buggy_code=req.buggy_code,
+                    bug_description=req.bug_description,
+                    fixed_code=result.fixed_code or "",
                 )
 
             return FixResponse(
@@ -1666,6 +1730,115 @@ def resume_session(session_id: str, key_info: dict = Depends(rate_check)):
     }
 
 
+@app.get("/sessions/{session_id}/memory")
+def get_session_memory(session_id: str, key_info: dict = Depends(rate_check)):
+    """
+    Get detailed memory data for a session.
+    Returns L2 reflections, L3 skills, RAG retrieval results, and recent fixes.
+    Used by the frontend memory panel (right sidebar).
+    """
+    if not state.agent:
+        raise HTTPException(status_code=503, detail="Agent not initialized")
+
+    # Get L2 reflections from reflection memory
+    l2_reflections = []
+    try:
+        if hasattr(state.agent, 'reflection_memory') and state.agent.reflection_memory:
+            # Retrieve recent reflections relevant to this session's bug type
+            session = state.agent.session_store.get_session(session_id) if state.agent.session_store else None
+            bug_type = None
+            if session:
+                metadata = session.get("metadata", {})
+                bug_desc = metadata.get("bug_description", "")
+                # Simple keyword-based bug type inference
+                bug_keywords = {
+                    "off-by-one": "off_by_one",
+                    "logic error": "logic_error",
+                    "null": "null_pointer",
+                    "index": "index_error",
+                    "type": "type_error",
+                    "import": "import_error",
+                    "syntax": "syntax_error",
+                    "memory": "memory_leak",
+                }
+                for kw, bt in bug_keywords.items():
+                    if kw in bug_desc.lower():
+                        bug_type = bt
+                        break
+
+            # Get all reflections from storage
+            if hasattr(state.agent.reflection_memory, '_storage') and state.agent.reflection_memory._storage:
+                for ref in state.agent.reflection_memory._storage[:10]:
+                    l2_reflections.append({
+                        "bug_type": ref.get("bug_type", "unknown"),
+                        "root_cause": ref.get("root_cause", ""),
+                        "lesson": ref.get("lesson", ""),
+                        "usefulness_score": ref.get("usefulness_score", 0.0),
+                    })
+    except Exception:
+        pass
+
+    # Get L3 skills
+    l3_skills = []
+    try:
+        if hasattr(state.agent, 'skill_manager') and state.agent.skill_manager:
+            if hasattr(state.agent.skill_manager, '_skills'):
+                for skill in list(state.agent.skill_manager._skills)[:10]:
+                    l3_skills.append({
+                        "skill_pattern": skill.get("pattern", skill.get("skill_pattern", "")),
+                        "hit_count": skill.get("hit_count", 0),
+                        "success_rate": skill.get("success_rate", 0.0),
+                    })
+    except Exception:
+        pass
+
+    # Get RAG results for this session
+    rag_results = []
+    try:
+        if hasattr(state.agent, 'rag_retriever') and state.agent.rag_retriever:
+            # RAG retriever doesn't persist per-session results easily,
+            # so we return the recent query context instead
+            session = state.agent.session_store.get_session(session_id) if state.agent.session_store else None
+            if session:
+                events = session.get("events", [])
+                # Find the last user message as the "query"
+                for ev in reversed(events):
+                    if ev.get("type") == "user_message":
+                        rag_results.append({
+                            "bug_type": "检索上下文",
+                            "summary": ev.get("content", "")[:100],
+                        })
+                        break
+    except Exception:
+        pass
+
+    # Get recent fixes from session history
+    recent_fixes = []
+    try:
+        if state.agent.session_store:
+            # Collect recent successful/failed fixes
+            all_sessions = state.agent.session_store.list_sessions() if hasattr(state.agent.session_store, 'list_sessions') else []
+            for sid in all_sessions[-10:]:
+                sess = state.agent.session_store.get_session(sid)
+                if sess:
+                    meta = sess.get("metadata", {})
+                    if meta.get("success") is not None:
+                        recent_fixes.append({
+                            "success": meta.get("success", False),
+                            "bug_description": meta.get("bug_description", ""),
+                        })
+    except Exception:
+        pass
+
+    return {
+        "session_id": session_id,
+        "l2_reflections": l2_reflections,
+        "l3_skills": l3_skills,
+        "rag_results": rag_results,
+        "recent_fixes": recent_fixes,
+    }
+
+
 @app.get("/metrics")
 def get_metrics(key_info: dict = Depends(require_admin)):
     """
@@ -1840,7 +2013,6 @@ if __name__ == "__main__":
     args = parse_args()
 
     # Rate limit config
-    global rate_limiter
     rate_limiter = SlidingWindowRateLimiter(
         max_requests=args.rate_limit,
         window_seconds=60,
@@ -1873,7 +2045,6 @@ if __name__ == "__main__":
     if args.no_auth:
         # Dev mode: inject a passthrough dependency
         import fastapi
-        global require_api_key, require_admin, rate_check
         def require_api_key(_: str = Header(None)) -> dict:
             return {"owner": "dev", "is_admin": True}
         def require_admin(_: str = Header(None)) -> dict:
@@ -1889,6 +2060,19 @@ if __name__ == "__main__":
     default_mem["reflection_memory"]  # access to ensure created
     default_mem["skill_manager"]
     state.rag_retriever = BugFixRetriever(knowledge_base_path=args.rag_path)
+
+    # 初始化 BadcaseFlightLoop（飞轮核心）
+    state.badcase_registry = BadcaseRegistry(
+        storage_path=str(Path("runs") / "badcase_registry.json"),
+        auto_triage=True,
+    )
+    state.badcase_flight_loop = BadcaseFlightLoop(
+        registry=state.badcase_registry,
+        reflection_memory=default_mem["reflection_memory"],
+        skill_manager=default_mem["skill_manager"],
+        benchmark_path=str(Path("runs") / "badcase_benchmark.json"),
+    )
+    logger.info(f"BadcaseFlightLoop initialized. Existing badcases: {state.badcase_registry.stats()['total']}")
 
     if args.reload:
         state.reflection_memory.reflections.clear()
@@ -1932,7 +2116,6 @@ if __name__ == "__main__":
         )
 
     # Update audit logger with rotation config
-    global audit_logger
     audit_logger = AuditLogger(
         log_dir=CFG.memory.log_dir,
         max_bytes=args.audit_max_bytes,
@@ -1940,6 +2123,90 @@ if __name__ == "__main__":
         backup_count=5,
     )
     logger.info(f"Audit log rotation: max_bytes={args.audit_max_bytes}, max_lines={args.audit_max_lines}")
+
+    # ==================== Badcase 复核 API ====================
+
+    @app.get("/badcase/pending")
+    def badcase_pending(key_info: dict = Depends(rate_check)):
+        """GET /badcase/pending — 查看所有待复核的 badcase（按 P0 优先）"""
+        if not state.badcase_flight_loop:
+            raise HTTPException(status_code=503, detail="BadcaseFlightLoop not initialized")
+        summary = state.badcase_flight_loop.get_pending_review_summary()
+        return JSONResponse(content=summary)
+
+    @app.post("/badcase/{case_id}/confirm")
+    def badcase_confirm(
+        case_id: str,
+        req: BadcaseConfirmRequest,
+        key_info: dict = Depends(require_admin),
+    ):
+        """
+        POST /badcase/{case_id}/confirm — 人工复核确认
+        body: {"root_cause": "模型对 zero division 处理有误"}
+        确认后 case 状态变为 confirmed，可补入评测集
+        """
+        if not state.badcase_flight_loop:
+            raise HTTPException(status_code=503, detail="BadcaseFlightLoop not initialized")
+        bc = state.badcase_flight_loop.on_review_confirmed(case_id, req.root_cause)
+        if bc is None:
+            raise HTTPException(status_code=404, detail=f"Case {case_id} not found")
+        return JSONResponse(content={"case_id": bc.id, "status": bc.review_status, "root_cause": bc.root_cause})
+
+    @app.post("/badcase/{case_id}/reject")
+    def badcase_reject(
+        case_id: str,
+        req: BadcaseRejectRequest,
+        key_info: dict = Depends(require_admin),
+    ):
+        """POST /badcase/{case_id}/reject — 人工复核拒绝（测试集本身有 bug）"""
+        if not state.badcase_flight_loop:
+            raise HTTPException(status_code=503, detail="BadcaseFlightLoop not initialized")
+        bc = state.badcase_registry.reject(case_id, req.reason)
+        if bc is None:
+            raise HTTPException(status_code=404, detail=f"Case {case_id} not found")
+        return JSONResponse(content={"case_id": bc.id, "status": bc.review_status})
+
+    @app.get("/badcase/stats")
+    def badcase_stats(key_info: dict = Depends(rate_check)):
+        """GET /badcase/stats — badcase 统计摘要"""
+        if not state.badcase_registry:
+            return {"total": 0}
+        return state.badcase_registry.stats()
+
+    # ==================== 辅助函数 ====================
+
+    def _classify_error(result, test_cases) -> str:
+        """
+        根据执行结果推断错误类型，面试时要能说清楚判断逻辑。
+        优先看 result.error_message，其次看 fixed_code 是否为空。
+        """
+        # 有 error_message → 从错误信息推断类型
+        if result.error_message:
+            err = result.error_message.lower()
+            if "syntax" in err:
+                return "compile_error"
+            if "timeout" in err:
+                return "timeout"
+            if "crash" in err or "segmentation" in err or "killed" in err:
+                return "crash"
+            if "index" in err or "indentation" in err or "attribute" in err:
+                return "runtime_error"
+            if "assert" in err or "test" in err and "fail" in err:
+                return "wrong_answer"
+        # 没有 error_message 但 success=False → 泛化 wrong_answer
+        if not result.success:
+            return "wrong_answer"
+        return "correct"
+
+    def _build_attempt_history(result) -> str:
+        """Backward-compatible wrapper for older local callers."""
+        return build_attempt_history(result)
+
+    class BadcaseConfirmRequest(BaseModel):
+        root_cause: str = Field(..., description="人工确认的根因分析")
+
+    class BadcaseRejectRequest(BaseModel):
+        reason: str = Field(..., description="拒绝原因（如：测试集本身有 bug）")
 
     logger.info(f"Starting server on http://{args.host}:{args.port}")
     uvicorn.run(

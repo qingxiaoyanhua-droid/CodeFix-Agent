@@ -1,0 +1,77 @@
+name: Nightly Evaluation
+
+on:
+  schedule:
+    # 每天凌晨 2:00 运行（北京时间 = UTC+8，cron 用 UTC）
+    - cron: "0 18 * * *"
+  workflow_dispatch:
+    # 手动触发，方便调试
+    inputs:
+      model_version:
+        description: "Model version tag"
+        required: false
+        default: ""
+
+jobs:
+  eval:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          pip install -r requirements.txt
+          pip install sentence-transformers  # 评测依赖
+
+      - name: Run nightly eval
+        run: |
+          python -m src.eval.nightly_harness \
+            --model-version "${{ github.sha }}" \
+            --benchmark "./data/benchmark/quixbugs.json" \
+            --output "./runs/eval_history"
+
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+
+      - name: Check regression
+        run: |
+          python -c "
+          import json, sys
+          from pathlib import Path
+          latest = Path('runs/eval_history/latest.json')
+          if latest.exists():
+              report = json.loads(latest.read_text())
+              if report.get('regression_detected'):
+                  print('🔴 REGRESSION DETECTED', file=sys.stderr)
+                  print(f'  pass@1 delta: {report[\"regression_delta\"]:.1%}')
+                  sys.exit(1)
+              else:
+                  print(f'✅ pass@1: {report[\"pass_rate\"]:.1%}')
+                  print(f'✅ badcase pass@1: {report[\"badcase_pass_rate\"]:.1%}')
+          else:
+              print('⚠️  No latest.json found')
+          "
+
+      - name: Upload eval reports
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: eval-reports
+          path: runs/eval_history/
+          retention-days: 30
+
+      - name: Notify on regression
+        if: failure()
+        run: |
+          echo "🔴 Regression detected in nightly eval. Check artifact for details."
+          # 企业微信 webhook（需要自己在 Secrets 配置）
+          # curl -X POST "${{ secrets.WEWORK_WEBHOOK }}" \
+          #   -H "Content-Type: application/json" \
+          #   -d '{"msgtype":"text","text":{"content":"🔴 CI 回归告警：pass@1 掉分，请检查 runs/eval_history/latest.json"}}'

@@ -38,15 +38,20 @@ OpenClaw = 大模型统筹层 + TaskPlanner + StateManager + ToolSelector + CoT 
 
 | 组件 | 文件 | 职责 | 状态 |
 |------|------|------|------|
-| **大模型统筹层** | `cot_react_agent.py` | 仓库级场景：扫描仓库定位候选文件，整合上下文给下游 | ⭐ 需加强 |
+| **大模型统筹层** | `cot_react_agent.py` + `multi_agent_orchestrator.py` | 仓库级场景：扫描仓库定位候选文件，整合上下文给下游；5层上下文压缩；CallGraph 溯源；StructuredFeedback 决策 | ⭐ 已完善 |
 | **决策层 - TaskPlanner** | `task_planner.py` | 意图识别、任务拆解、规划生成 | ⭐ 新增 |
 | **状态层 - StateManager** | `state_manager.py` | 多轮上下文、历史轨迹、中间变量、循环检测 | ⭐ 新增 |
 | **工具层 - ToolSelector** | `tool_selector.py` | 工具注册、条件路由、动态选择、fallback | ⭐ 新增 |
-| **执行层 - CoT Engine** | `cot_react_agent.py` | 小模型生成 CoT 四步推理 + 修复代码 | 已有 |
+| **执行层 - CoT Engine** | `cot_react_agent.py` + `solver_agent.py` | 小模型生成 CoT 四步推理 + 修复代码；StructuredFeedback 驱动重试决策 | 已有 |
+| **验证层 - ReviewerAgent** | `reviewer_agent.py` | 结构化审查反馈（ReviewStatus/ActionType）；Compile+Test+Ruff 三阶段验证；Ruff 轻量优化 pass；CallGraph 溯源失败原因 | ⭐ 已重构 |
 | **验证层 - Harness** | `cot_react_agent.py` (CodeExecutor) | 三阶段执行：compile → exec → test | 已有 |
 | **记忆层 - DECENTMEM** | `dual_pool_memory.py` | E-pool 利用池 + X-pool 探索池，DECENTMEM 双池架构 | ⭐ 新增 |
+| **记忆层 - ContextCompressor** | `context_compressor.py` | 5层渐进压缩（snip/micro/collapse/auto/reactive），防止 token 爆炸 | ⭐ 新增 |
+| **记忆层 - MemoryAgent** | `memory_agent.py` | RAG 首尾注入优化（buggy_code 末尾紧贴 RAG）；FeedbackRAG 按需重检索 | ⭐ 新增 |
 | **LLM-as-a-Judge** | `llm_judge.py` | Stage-level 评估替代启发式评分，驱动路由器权重更新 | ⭐ 新增 |
 | **在线路由器** | `online_router.py` | E/X 池动态选择 + bandit 权重更新，替代固定 RAG 检索 | ⭐ 新增 |
+| **AST Tool 统一封装** | `ast_tool.py` | BaseTool/ToolSchema/ToolRegistry 抽象；ASTLocate/ASTReplace/CallGraphTrace 三工具；高风险工具有 is_read_only 标记 | ⭐ 新增 |
+| **StructuredFeedback** | `reviewer_feedback.py` | ReviewStatus/ActionType/BugReport dataclass，action 映射：success→DONE/partial+0.85→DONE/partial→RETRY/failed→RETRY | ⭐ 新增 |
 | **DECENTMEM GRPO** | `grpo_codefix_train_decentmem.py` | 自适应 reward 替代固定权重，路由器驱动训练 | ⭐ 新增 |
 | **集成示例** | `decentmem_integration.py` | DECENTMEM 三组件集成示例 + 路由器模拟 | ⭐ 新增 |
 | **面试话术** | `DECENTMEM_面试话术.md` | 改造点讲解 + 常见追问应答 | ⭐ 新增 |
@@ -61,6 +66,7 @@ OpenClaw = 大模型统筹层 + TaskPlanner + StateManager + ToolSelector + CoT 
 - **岗位描述**：利用 AI 极大提升研发效率，需要后端开发 + Docker + CI/CD + AI 编程经验
 - **面试时间**：一面（明天）
 - **工作地点**：阿里巴巴云谷园区（杭州）
+- **最新更新**：2026-07-11 新增 AB 评测框架、MCP 工具链、可观测性组件（OTel/Prometheus/Langfuse）、Redis 会话后端、Token 估算器、告警系统
 
 ### CI/CD 速记（给 AI 快速上手）
 
@@ -175,17 +181,17 @@ suggest_fix_target("iter_slices")
 
 **核心问题**：大模型协调后整合的上下文（文件内容 + 调用链 + 错误信息）可能超过小模型的 4k token 窗口。
 
-**解决方案**：`CompactionPipeline` 按需渐进压缩，不浪费就不压缩。
+**解决方案**：`ContextCompressor` 按需渐进压缩，不浪费就不压缩。
 
 | 层 | 名称 | 触发条件 | 手段 |
 |----|------|---------|------|
-| L1 | Budget Reduction | 单个工具输出 > 8000 字符 | 截断 |
-| L2 | Snip | 历史 > 30000 字符 | 裁剪低价值片段 |
-| L3 | Microcompact | token > 40000 | 合并重复工具结果 |
-| L4 | Context Collapse | token > 60000 | 时间投影摘要 |
-| L5 | Auto-compact | token > 80000 | LLM 语义摘要 |
+| L1 | snip_compact | 单个 tool_result 超过 threshold 轮 | 替换为 `{"type": "snipped", "compressed_rounds": N}` 占位符 |
+| L2 | micro_compact | 尾部超过 keep_tail 条 | strip 中间条目的 tool_result 内容，保留结构 |
+| L3 | context_collapse | 同一 task_id 内连续 collapse_after 轮相同 outcome | 折叠为 `{"type": "collapsed", ...}` |
+| L4 | auto_compact | token 超过 budget（默认 32000） | 调用 `llm_summarize_fn` 生成语义摘要 |
+| L5 | reactive_compact | compile_error 出现 | 保留错误当前轮 + 上一轮，压缩中间成功轮 |
 
-**原则**：前面的层更轻量、更快；只有前面不够才触发后面的层。每层压缩都记录到 session，方便回溯。
+**原则**：前面的层更轻量、更快；只有前面不够才触发后面的层。集成在 `MemoryAgent.run()`（len(trajectory) > 15 触发）和 `Orchestrator._phase_memory_retrieve()`（写入 `compressed_trajectory`）。
 
 ### 3.4 为什么是大模型协调 grep + AST
 

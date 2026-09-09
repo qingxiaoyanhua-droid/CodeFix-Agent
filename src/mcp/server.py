@@ -14,6 +14,9 @@ from typing import Any, Dict, List, Optional
 from .tools.filesystem import (
     read_file,
     list_directory,
+    glob_files,
+    search_code,
+    build_progressive_context,
     search_in_file,
     get_code_structure,
     get_file_info,
@@ -78,6 +81,52 @@ def get_tool_schemas() -> List[Dict[str, Any]]:
                     }
                 },
                 "required": ["path"]
+            }
+        },
+        {
+            "name": "glob_files",
+            "description": "按glob模式递归查找仓库文件，自动跳过构建产物和依赖目录。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "root_path": {"type": "string"},
+                    "pattern": {"type": "string", "default": "**/*"},
+                    "max_results": {"type": "integer", "default": 200},
+                    "include_hidden": {"type": "boolean", "default": False}
+                },
+                "required": ["root_path"]
+            }
+        },
+        {
+            "name": "search_code",
+            "description": "跨仓库搜索代码，优先使用ripgrep并返回结构化文件和行号。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "root_path": {"type": "string"},
+                    "pattern": {"type": "string"},
+                    "include_globs": {"type": "array", "items": {"type": "string"}},
+                    "case_sensitive": {"type": "boolean", "default": False},
+                    "regex": {"type": "boolean", "default": True},
+                    "context_lines": {"type": "integer", "default": 2},
+                    "max_matches": {"type": "integer", "default": 100}
+                },
+                "required": ["root_path", "pattern"]
+            }
+        },
+        {
+            "name": "build_progressive_context",
+            "description": "按失败轮次渐进扩大仓库搜索范围，并在token预算内构建最小上下文包。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "root_path": {"type": "string"},
+                    "query": {"type": "string"},
+                    "level": {"type": "integer", "minimum": 1, "maximum": 3, "default": 1},
+                    "include_globs": {"type": "array", "items": {"type": "string"}},
+                    "token_budget": {"type": "integer", "default": 8000}
+                },
+                "required": ["root_path", "query"]
             }
         },
         {
@@ -220,6 +269,9 @@ TOOL_MAP = {
     # Filesystem
     "read_file": read_file,
     "list_directory": list_directory,
+    "glob_files": glob_files,
+    "search_code": search_code,
+    "build_progressive_context": build_progressive_context,
     "search_in_file": search_in_file,
     "get_code_structure": get_code_structure,
     "get_file_info": get_file_info,

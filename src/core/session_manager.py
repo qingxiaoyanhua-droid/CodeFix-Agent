@@ -38,6 +38,7 @@ MySQL Backend (optional):
 from __future__ import annotations
 
 import json
+import gzip
 import os
 import time
 import logging
@@ -75,23 +76,23 @@ class FileSessionBackend:
         self.checkpoint_dir = checkpoint_dir
 
     def save_session(self, session_id: str, data: Dict) -> None:
-        cp_path = self.checkpoint_dir / f"{session_id}.checkpoint.json"
-        with open(cp_path, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
+        cp_path = self.checkpoint_dir / f"{session_id}.checkpoint.json.gz"
+        with gzip.open(cp_path, "wt", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
 
     def load_session(self, session_id: str) -> Optional[Dict]:
-        cp_path = self.checkpoint_dir / f"{session_id}.checkpoint.json"
+        cp_path = self.checkpoint_dir / f"{session_id}.checkpoint.json.gz"
         if not cp_path.exists():
             return None
         try:
-            with open(cp_path, encoding="utf-8") as f:
+            with gzip.open(cp_path, "rt", encoding="utf-8") as f:
                 return json.load(f)
-        except (json.JSONDecodeError, IOError) as e:
+        except (json.JSONDecodeError, IOError, OSError) as e:
             logger.warning(f"[FileSessionBackend] Failed to load checkpoint {session_id}: {e}")
             return None
 
     def delete_session(self, session_id: str) -> None:
-        cp_path = self.checkpoint_dir / f"{session_id}.checkpoint.json"
+        cp_path = self.checkpoint_dir / f"{session_id}.checkpoint.json.gz"
         if cp_path.exists():
             cp_path.unlink()
 

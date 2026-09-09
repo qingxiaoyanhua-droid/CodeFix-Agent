@@ -1,0 +1,57 @@
+name: Eval Regression
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main]
+
+jobs:
+  smoke-test:
+    name: Smoke Test
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+          cache: "pip"
+      - name: Install dependencies
+        run: |
+          pip install -r requirements.txt
+      - name: Run smoke test
+        run: |
+          python tests/smoke_test_state_refactor.py
+      - name: Run unit tests
+        run: |
+          python -m pytest tests/ -v --tb=short
+
+  eval-regression:
+    name: Eval Regression
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    needs: smoke-test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+          cache: "pip"
+      - name: Install dependencies
+        run: |
+          pip install -r requirements.txt
+      - name: Run benchmark
+        run: |
+          python src/eval/eval_benchmark.py --full
+      - name: Run A/B comparison
+        run: |
+          python src/eval/ab_analyzer.py --compare baseline,head
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: eval-results
+          path: |
+            runs/eval_*.json
+            runs/ab_*.json

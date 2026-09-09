@@ -16,14 +16,18 @@ Memory Agent: 三层记忆 + RAG 的统一调度层
 from __future__ import annotations
 
 import json
+import logging
 import time
 import hashlib
 from dataclasses import dataclass, field
-from typing import List, Dict, Optional, Any
+from typing import List, Dict, Optional, Any, Callable
 
-from base_agent import BaseAgent, AgentProfile, AgentCapability, SharedContext
+from base_agent import BaseAgent, AgentProfile, AgentCapability, SharedContext, AgentMessage, MessageType
 from dual_pool_memory import DualPoolMemory, MemoryPiece
 from rag.enterprise_rag_pipeline import CodeRepairRAGPipeline
+from memory.context_compressor import ContextCompressor
+
+logger = logging.getLogger(__name__)
 
 
 # ==================== L1/L2/L3 记忆操作 ====================
@@ -108,6 +112,12 @@ class MemoryAgent(BaseAgent):
         # 写入质量门槛
         self.write_quality_threshold = 0.5
 
+        # 5 层上下文压缩管线（参考 Claude Code 设计）
+        self.compressor = ContextCompressor()
+
+        # RAG 注入位置优化：保存上一轮反馈 RAG 结果，供下一轮 prompt 拼接
+        self._last_feedback_rag: List[Dict] = []
+
     # ==================== 核心：检索 ====================
 
     def run(self, context: SharedContext) -> Dict[str, Any]:
@@ -142,6 +152,31 @@ class MemoryAgent(BaseAgent):
 
         result.retrieval_time_ms = (time.time() - t0) * 1000
 
+        # ---- Globex-inspired Cache Breakpoint：按 token 数触发压缩（非按步数）----
+        # 触发阈值：token 超过 budget 的 47% 时压缩（约 15000 tokens）
+        compressed_trajectory = None
+        try:
+            trajectory = getattr(context, "trajectory", None) or []
+            current_tokens = trajectory_tokens(trajectory)
+            token_budget = self.compressor.token_budget
+            compress_threshold = int(token_budget * 0.47)
+
+            if current_tokens > compress_threshold:
+                compressed_trajectory = self.compressor.compress(
+                    trajectory=trajectory,
+                    llm_summarize_fn=None,
+                    token_budget=token_budget,
+                )
+                # 写回 context，让下游能看到压缩后的轨迹
+                context.trajectory = compressed_trajectory
+                logger.debug(
+                    f"[MemoryAgent] Cache breakpoint: "
+                    f"{len(trajectory)} steps ({current_tokens} tokens) -> "
+                    f"{len(compressed_trajectory)} steps"
+                )
+        except Exception as e:
+            logger.debug(f"[MemoryAgent] trajectory compress skipped: {e}")
+
         # 写入 SharedContext
         context.memory_output = {
             "retrieval_result": self._to_dict(result),
@@ -149,7 +184,11 @@ class MemoryAgent(BaseAgent):
                 "bug_type": query.bug_type,
                 "keywords": query.keywords,
             },
+            # 如果有上一轮 feedback RAG，附加到 memory_output
+            "feedback_rag": list(self._last_feedback_rag),
         }
+        if compressed_trajectory is not None:
+            context.memory_output["compressed_trajectory"] = compressed_trajectory
 
         # 更新 L1 上下文
         self._update_l1_context(context)
@@ -298,6 +337,102 @@ class MemoryAgent(BaseAgent):
         """将 X-pool 中高质量碎片合并到 E-pool"""
         return self.dual_pool.consolidate_x_to_e()
 
+    # ==================== A2A 处理（去中心化第一步） ====================
+
+    def handle_message(self, message: AgentMessage) -> Optional[AgentMessage]:
+        """
+        Memory Agent 的 A2A 入口。
+
+        现在支持两类消息：
+          - request == "write_x_pool_lesson"（来自 Reviewer）
+              把"被 reviewer 拒掉的回合"作为教训立刻写入 X-pool，
+              不再等 Orchestrator 的 _phase_memory_write 阶段。
+          - msg_type == REQUEST 且 content 里有 "hint"（来自 Reviewer 回复 Solver 的追问）
+              把 hint 记录到 L2 failures 里，下轮 retrieve 时可被命中。
+        """
+        content = message.content or {}
+        request = content.get("request", "")
+
+        try:
+            if request == "write_x_pool_lesson":
+                self._handle_a2a_write_lesson(content)
+                return AgentMessage(
+                    msg_type=MessageType.RESPONSE,
+                    sender=self.name,
+                    recipient=message.sender,
+                    content={"ack": True, "written": "x_pool"},
+                    in_reply_to=message.msg_id,
+                    related_task_id=message.related_task_id,
+                    status="ok",
+                )
+
+            if "hint" in content:
+                # Reviewer 给 Solver 的细粒度 hint，顺手落一份到 L2 failures
+                self.l2_failures.append({
+                    "task_id": content.get("task_id", message.related_task_id),
+                    "round": content.get("round"),
+                    "hint": content.get("hint", ""),
+                    "source": "a2a_reviewer_hint",
+                    "timestamp": time.time(),
+                })
+                # 也保留 pending 给 pop_messages()（兼容老调用方）
+                self._pending_messages.append(message)
+                return AgentMessage(
+                    msg_type=MessageType.RESPONSE,
+                    sender=self.name,
+                    recipient=message.sender,
+                    content={"ack": True, "stored": "l2"},
+                    in_reply_to=message.msg_id,
+                    related_task_id=message.related_task_id,
+                    status="ok",
+                )
+
+            # 其它消息走基类默认行为（仅缓存到 _pending_messages）
+            return super().handle_message(message)
+        except Exception as e:
+            logger.warning(f"[MemoryAgent] a2a handle failed: {e}")
+            return AgentMessage(
+                msg_type=MessageType.RESPONSE,
+                sender=self.name,
+                recipient=message.sender,
+                content={"ack": False, "error": str(e)},
+                in_reply_to=message.msg_id,
+                related_task_id=message.related_task_id,
+                status="error",
+            )
+
+    def _handle_a2a_write_lesson(self, content: Dict[str, Any]) -> None:
+        """
+        把"被 Reviewer 拒掉的回合"作为一条 X-pool 教训写入。
+        """
+        try:
+            # MemoryPiece 没有 trajectory / error_pattern / timestamp 字段，
+            # 修正为正确字段：round 信息存在 cot_steps，timestamp 用 last_used。
+            piece = MemoryPiece(
+                piece_id=hashlib.md5(
+                    (content.get("task_id", "unknown") + "_a2a").encode()
+                ).hexdigest()[:12],
+                task_type="a2a_reviewer_reject",
+                bug_signature=str(content.get("errors", []))[:200],
+                full_buggy_code="",
+                cot_steps=[{"round": content.get("round"), "source": "a2a"}],
+                final_fix="",
+                fix_status="failed",
+                judge_scores={},
+                execution_pass_rate=0.0,
+                source="a2a_reviewer_reject",
+                agent_pool="X-pool",
+                stage_pool="L1",
+                last_used=time.time(),
+            )
+            self.dual_pool.add_to_x_pool(piece)
+            logger.debug(
+                f"[MemoryAgent] A2A lesson written to X-pool "
+                f"task={piece.task_id} round={content.get('round')}"
+            )
+        except Exception as e:
+            logger.debug(f"[MemoryAgent] write lesson failed: {e}")
+
     # ==================== RAG ====================
 
     def _retrieve_rag(self, query: MemoryQuery) -> List[Dict]:
@@ -322,6 +457,163 @@ class MemoryAgent(BaseAgent):
             ]
         except Exception:
             return []
+
+    # ==================== Prompt 注入（首尾记忆 + RAG 位置优化）====================
+
+    def _build_prompt_v2(
+        self,
+        buggy_code: str,
+        bug_description: str,
+        memory_output: Optional[Dict] = None,
+    ) -> str:
+        """
+        优化后的 prompt 拼接顺序（首尾记忆核心）：
+          [bug_desc + buggy_code] → [L2 lessons] → [L3 SOPs] → [E-pool] →
+          [目标: buggy_code 末尾追加 RAG 结果] → [系统指令]
+
+        关键：RAG 放在 buggy_code 之后、用户指令之前（首尾位置 → 强注意力区）。
+        """
+        retrieval = (memory_output or {}).get("retrieval_result", {})
+
+        # ---- Part 1: 任务主体（最前面）----
+        prompt_parts: List[str] = [
+            f"Bug: {bug_description}",
+            "",
+            "Buggy Code:",
+            "```python",
+            buggy_code,
+            "```",
+        ]
+
+        # ---- Part 2: L2 lessons ----
+        l2 = retrieval.get("l2_memories", []) or []
+        if l2:
+            prompt_parts.append("")
+            prompt_parts.append("--- LESSONS FROM PAST SIMILAR BUGS ---")
+            for i, m in enumerate(l2[:2], 1):
+                prompt_parts.append(
+                    f"\nLesson {i}:\n"
+                    f"- Bug type: {m.get('bug_type', 'unknown')}\n"
+                    f"- What failed: {m.get('failure_reason', '')[:100]}"
+                )
+            prompt_parts.append("\nApply these lessons to avoid repeating the same mistakes.")
+
+        # ---- Part 3: L3 SOPs ----
+        l3 = retrieval.get("l3_memories", []) or []
+        if l3:
+            prompt_parts.append("")
+            prompt_parts.append("--- RELEVANT FIX SOPs FROM PAST SUCCESSES ---")
+            for i, m in enumerate(l3[:2], 1):
+                prompt_parts.append(
+                    f"\nSkill {i}:\n"
+                    f"- Bug type: {m.get('bug_type', 'unknown')}\n"
+                    f"- Fix snippet: {m.get('fixed_code_snippet', m.get('final_fix', ''))[:150]}"
+                )
+            prompt_parts.append("\nFollow these SOPs where applicable.")
+
+        # ---- Part 4: E-pool 成功轨迹 ----
+        e_pool = retrieval.get("e_pool_memories", []) or []
+        if e_pool:
+            prompt_parts.append("")
+            prompt_parts.append("--- SIMILAR SUCCESSFUL FIXES ---")
+            for i, m in enumerate(e_pool[:2], 1):
+                prompt_parts.append(
+                    f"\nExample {i} ({m.get('task_type', '')}):\n"
+                    f"- Bug signature: {m.get('bug_signature', '')[:100]}\n"
+                    f"- Fix: {m.get('final_fix', '')[:150]}"
+                )
+
+        # ---- Part 5: 目标位置 — buggy_code 末尾追加 RAG 结果（首尾记忆）----
+        rag_results = retrieval.get("rag_results", []) or []
+        feedback_rag = (memory_output or {}).get("feedback_rag", []) or []
+        combined_rag = list(rag_results) + list(feedback_rag)
+
+        if combined_rag:
+            prompt_parts.append("")
+            prompt_parts.append("--- TARGET: RAG NEAR BUGGY CODE ---")
+            prompt_parts.append(
+                "（下列知识库片段直接对应上述 buggy code，请优先参考）"
+            )
+            for i, r in enumerate(combined_rag[:3], 1):
+                source_tag = r.get("source", "knowledge_base")
+                score = r.get("score", 0.0)
+                prompt_parts.append(
+                    f"\nRAG {i} (source={source_tag}, score={score:.2f}):\n"
+                    f"- {r.get('content', '')[:300]}"
+                )
+            # 把 RAG 段紧贴在 buggy_code 区块末尾（首尾记忆强化）
+            prompt_parts.append("")
+            prompt_parts.append("```python")
+            prompt_parts.append(buggy_code)
+            prompt_parts.append("```")
+
+        # ---- Part 6: 系统指令（最后）----
+        prompt_parts.append("")
+        prompt_parts.append("Fix the bug. Follow the required format.")
+
+        return "\n".join(prompt_parts)
+
+    # ==================== Feedback RAG（失败后精准重检索）====================
+
+    def trigger_feedback_rag(
+        self,
+        error_message: str = "",
+        compile_error: str = "",
+        top_k: int = 3,
+    ) -> List[Dict]:
+        """
+        当 Reviewer 失败后，用更精准的失败信息作为 query 重新检索 RAG。
+        把检索结果缓存到 self._last_feedback_rag，下一轮 prompt 会自动注入到 RAG 段。
+
+        Args:
+            error_message:  Reviewer 的整体错误信息
+            compile_error:  编译错误的细节
+            top_k:          返回多少条
+
+        Returns:
+            检索结果列表（dict），同时写入 self._last_feedback_rag
+        """
+        if not self.rag_pipeline:
+            return []
+
+        # 拼装更精准的 query：错误信息 + 编译错误
+        query_parts: List[str] = []
+        if error_message:
+            query_parts.append(f"Error: {error_message}")
+        if compile_error:
+            query_parts.append(f"CompileError: {compile_error}")
+        feedback_query = " ".join(query_parts) or "compile error in code repair"
+
+        try:
+            rag_results = self.rag_pipeline.search(
+                query=feedback_query,
+                top_k=top_k,
+                use_rerank=True,
+            )
+            results = [
+                {
+                    "content": r.chunk.content[:300],
+                    "score": r.score,
+                    "relevance": r.relevance,
+                    "source": f"{r.source}|feedback_rag",
+                    "feedback_query": feedback_query,
+                }
+                for r in rag_results
+            ]
+        except Exception as e:
+            logger.debug(f"[MemoryAgent] trigger_feedback_rag search failed: {e}")
+            results = []
+
+        self._last_feedback_rag = results
+        logger.info(
+            f"[MemoryAgent] trigger_feedback_rag: query_len={len(feedback_query)}, "
+            f"hits={len(results)}"
+        )
+        return results
+
+    def clear_feedback_rag(self) -> None:
+        """清空 feedback RAG 缓存（任务成功 / 切换任务时调用）"""
+        self._last_feedback_rag = []
 
     # ==================== 辅助方法 ====================
 

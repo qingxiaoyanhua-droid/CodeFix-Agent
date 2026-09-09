@@ -3015,8 +3015,29 @@ class CoTReActAgent:
         # ---- Compaction Pipeline: 重置迭代历史 ----
         self._iteration_history = []
 
+        # ---- Recovery Manager: 尝试从 checkpoint 恢复 ----
+        resumed_state = None
+        if session_id:
+            checkpoint = self.recovery_manager.load_checkpoint(session_id)
+            if checkpoint and checkpoint.get("agent_state"):
+                resumed_state = checkpoint["agent_state"]
+                previous_cot_text = resumed_state.get("previous_cot_text", "")
+                previous_code = resumed_state.get("previous_code", "")
+                previous_error = resumed_state.get("previous_error", "")
+                if resumed_state.get("buggy_code"):
+                    buggy_code = resumed_state["buggy_code"]
+                if resumed_state.get("bug_description"):
+                    bug_description = resumed_state["bug_description"]
+                logger.info(
+                    f"[Recovery] Resumed from checkpoint: "
+                    f"iteration={resumed_state.get('iteration', 0)}, "
+                    f"previous_code_len={len(previous_code)}, "
+                    f"previous_error_len={len(previous_error)}"
+                )
+
         # ---- L2 Retrieval: relevant past reflection (what NOT to do) ----
-        past_reflections = self.reflection_memory.retrieve(
+        if not resumed_state:
+            past_reflections = self.reflection_memory.retrieve(
             bug_description, buggy_code, top_k=2
         )
         if past_reflections:

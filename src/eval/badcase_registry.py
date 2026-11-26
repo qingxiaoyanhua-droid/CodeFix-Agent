@@ -82,6 +82,10 @@ class Priority(IntEnum):
     P0 = 0
 
 class FailureCategory(str, Enum):
+    ROUTING_ERROR = "routing_error"
+    RETRIEVAL_ERROR = "retrieval_error"
+    GENERATION_ERROR = "generation_error"
+    COMPILE_ERROR = "compile_error"
     LOCALIZATION_ERROR = "localization_error"
     CONTEXT_INSUFFICIENT = "context_insufficient"
     MODEL_CAPABILITY_GAP = "model_capability_gap"
@@ -137,6 +141,11 @@ class Badcase:
     approved_for_memory: bool = False
     approved_for_training: bool = False
     benchmark_version: str = ""
+    # A recurrence is counted only when a case that was previously fixed fails again.
+    failure_count: int = 1
+    recurrence_count: int = 0
+    last_failed_at: float = 0.0
+    fixed_at: float = 0.0
 
     def to_dict(self) -> Dict:
         d = asdict(self)
@@ -173,6 +182,10 @@ class Badcase:
             approved_for_memory=bool(d.get("approved_for_memory", False)),
             approved_for_training=bool(d.get("approved_for_training", False)),
             benchmark_version=d.get("benchmark_version", ""),
+            failure_count=max(1, int(d.get("failure_count", 1))),
+            recurrence_count=max(0, int(d.get("recurrence_count", 0))),
+            last_failed_at=float(d.get("last_failed_at", d.get("created_at", 0.0))),
+            fixed_at=float(d.get("fixed_at", 0.0)),
         )
 
 
@@ -259,9 +272,15 @@ class BadcaseRegistry:
         # 去重
         existing = self.find(bc_id)
         if existing:
+            was_fixed = existing.review_status == "fixed"
             existing.bug_description = bug_description or existing.bug_description
             existing.model_output = model_output
             existing.error_type = error_type
+            existing.failure_count += 1
+            existing.last_failed_at = time.time()
+            if was_fixed:
+                existing.recurrence_count += 1
+                existing.review_status = "pending"
             if attempt_history:
                 existing.attempt_history = attempt_history
             for name, value in (("failure_category", failure_category), ("repo_id", repo_id), ("source_version", source_version), ("model_version", model_version), ("prompt_version", prompt_version), ("rag_version", rag_version)):
@@ -297,6 +316,7 @@ class BadcaseRegistry:
             evidence=evidence or [], repo_id=repo_id, source_version=source_version,
             model_version=model_version, prompt_version=prompt_version, rag_version=rag_version,
             safety_checked=safety_checked,
+            last_failed_at=time.time(),
         )
         self._cases.append(bc)
         self.save()
@@ -361,12 +381,19 @@ class BadcaseRegistry:
             by_status[c.review_status] = by_status.get(c.review_status, 0) + 1
             by_priority[c.priority.name] = by_priority.get(c.priority.name, 0) + 1
             by_category[c.failure_category] = by_category.get(c.failure_category, 0) + 1
+        ever_fixed = [c for c in self._cases if c.fixed_at > 0]
+        recurred = [c for c in ever_fixed if c.recurrence_count > 0]
         return {
             "total": total,
             "by_status": by_status,
             "by_priority": by_priority,
             "by_failure_category": by_category,
             "pending_p0": len(self.by_priority(Priority.P0)),
+            "ever_fixed": len(ever_fixed),
+            "recurred_fixed_cases": len(recurred),
+            "fixed_badcase_recurrence_rate": (
+                len(recurred) / len(ever_fixed) if ever_fixed else None
+            ),
         }
 
     # ----- 复核操作 -----
@@ -437,6 +464,7 @@ class BadcaseRegistry:
         if bc is None:
             return None
         bc.review_status = "fixed"
+        bc.fixed_at = time.time()
         self.save()
         logger.info(f"[BadcaseRegistry] {case_id} marked fixed")
         return bc
@@ -553,6 +581,7 @@ class BadcaseFlightLoop:
         model_output: str,
         error_type: str,
         attempt_history: str = "",
+        failure_category: str = "",
     ):
         """
         模型修复失败时调用：登记 badcase + 触发 L2 Reflection。
@@ -564,6 +593,7 @@ class BadcaseFlightLoop:
             model_output=model_output,
             error_type=error_type,
             attempt_history=attempt_history,
+            failure_category=failure_category,
         )
         logger.info(f"[FlightLoop] Badcase registered: {bc.id} priority={bc.priority.name}")
 

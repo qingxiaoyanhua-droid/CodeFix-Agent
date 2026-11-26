@@ -20,75 +20,20 @@ logger = logging.getLogger(__name__)
 # ==================== Stdio 协议（供 MCP Client 调用） ====================
 
 def run_stdio_server():
-    """
-    标准 MCP Stdio Server 循环。
-    MCP Client 通过 stdin 发送 JSON-RPC 请求，Server 通过 stdout 返回响应。
-    """
+    """Run the official SDK handshake and stdio transport; never silently downgrade."""
     if not MCP_SDK_AVAILABLE:
-        logger.error("MCP SDK not installed. Install with: pip install mcp")
-        logger.info("Falling back to simple JSON-RPC mode")
-        run_simple_stdio_server()
-        return
+        raise RuntimeError("MCP SDK unavailable; install the project's [mcp] extra")
+    import asyncio
+    from mcp.server.stdio import stdio_server
+    from .server import mcp_server
 
-    try:
-        from mcp.server.stdio import serve
+    async def main():
+        async with stdio_server() as (read_stream, write_stream):
+            await mcp_server.run(read_stream, write_stream,
+                                 mcp_server.create_initialization_options())
 
-        async def main():
-            from .server import mcp_server
-            async with serve(mcp_server):
-                logger.info("CodeFix-Agent MCP Server started (stdio mode)")
-                await any(asyncio_future for asyncio_future in {})
+    asyncio.run(main())
 
-        # 使用 asyncio 运行
-        import asyncio
-        asyncio.run(main())
-
-    except Exception:
-        run_simple_stdio_server()
-
-
-def run_simple_stdio_server():
-    """
-    简单的 JSON-RPC Stdio 实现（不依赖 MCP SDK）。
-    协议：
-    - 输入：{"jsonrpc": "2.0", "method": "tools/call", "params": {"name": "...", "arguments": {...}}, "id": 1}
-    - 输入：{"jsonrpc": "2.0", "method": "tools/list", "params": {}, "id": 2}
-    - 输出：{"jsonrpc": "2.0", "result": {...}, "id": 1}
-    """
-    while True:
-        try:
-            line = sys.stdin.readline()
-            if not line:
-                break
-
-            request = json.loads(line.strip())
-            method = request.get("method", "")
-            req_id = request.get("id")
-
-            if method == "tools/list":
-                result = {"tools": get_tool_schemas()}
-            elif method == "tools/call":
-                params = request.get("params", {})
-                name = params.get("name", "")
-                arguments = params.get("arguments", {})
-                result = call_tool(name, arguments)
-            else:
-                result = {"error": f"Unknown method: {method}"}
-
-            response = {"jsonrpc": "2.0", "result": result, "id": req_id}
-            sys.stdout.write(json.dumps(response, ensure_ascii=False) + "\n")
-            sys.stdout.flush()
-
-        except json.JSONDecodeError:
-            continue
-        except KeyboardInterrupt:
-            break
-        except Exception as e:
-            logger.exception("Stdio server error")
-            break
-
-
-# ==================== Direct 调用（调试用） ====================
 
 def run_direct_demo(mode: str = "filesystem"):
     """直接调用 MCP 工具，调试用"""
@@ -144,7 +89,10 @@ if __name__ == "__main__":
         action="store_true",
         help="以 stdio server 模式运行（供 MCP Client 调用）"
     )
+    parser.add_argument("--workspace-root", default=".", help="Allowed repository root")
     args = parser.parse_args()
+    from .server import configure_workspace
+    configure_workspace(args.workspace_root)
 
     if args.stdio:
         run_stdio_server()

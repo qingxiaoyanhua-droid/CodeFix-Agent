@@ -33,6 +33,11 @@ from enum import Enum
 import logging
 
 try:
+    from ..tools.runtime import ToolRuntime, ToolSpec, callable_schema
+except ImportError:
+    from tools.runtime import ToolRuntime, ToolSpec, callable_schema
+
+try:
     from .agent_process_metrics import AgentProcessMetrics
 except ImportError:
     from agent_process_metrics import AgentProcessMetrics
@@ -76,6 +81,9 @@ class Tool:
 
     # 实现
     func: Optional[Callable] = None  # 实际执行函数（由 Agent 注入）
+    idempotent: bool = False
+    requires_approval: bool = False
+    scope: str = "read"
 
 
 @dataclass
@@ -94,6 +102,8 @@ class ToolResult:
     # 性能信息
     latency_ms: float = 0.0
     tokens_used: int = 0
+    error_code: Optional[str] = None
+    call_id: str = ""
 
     def to_dict(self) -> Dict:
         return {
@@ -105,6 +115,8 @@ class ToolResult:
             "should_retry": self.should_retry,
             "fallback_tool": self.fallback_tool,
             "latency_ms": self.latency_ms,
+            "error_code": self.error_code,
+            "call_id": self.call_id,
         }
 
 
@@ -316,19 +328,29 @@ class ToolRegistry:
         for t in tools:
             self.register(t)
 
-    def register(self, tool: Tool):
+    def register(self, tool: Tool, *, replace: bool = False):
         """注册一个工具"""
+        if tool.name in self._tools and not replace:
+            raise ValueError(f"Tool already registered: {tool.name}")
         self._tools[tool.name] = tool
         logger.debug(f"[ToolRegistry] Registered tool: {tool.name}")
 
     def register_function(self, name: str, func: Callable,
-                          category: ToolCategory = ToolCategory.REASONING):
+                          category: ToolCategory = ToolCategory.REASONING, *, replace=False):
         """快速注册一个函数为工具"""
+        existing = self.get(name)
+        if existing:
+            if existing.func is not None and not replace:
+                raise ValueError(f"Tool already implemented: {name}")
+            if existing.input_schema.get("type") != "object":
+                existing.input_schema = callable_schema(func, existing.input_schema)
+            existing.func = func
+            return
         tool = Tool(
             name=name,
             category=category,
             description=func.__doc__ or f"Tool: {name}",
-            input_schema={},
+            input_schema=callable_schema(func),
             output_schema={},
             func=func,
         )
@@ -492,8 +514,9 @@ class ToolSelector:
         result = selector.execute(tool_name, inputs, state)
     """
 
-    def __init__(self):
+    def __init__(self, guard=None):
         self.registry = ToolRegistry()
+        self.runtime = ToolRuntime(guard=guard)
         self.router = ConditionalRouter(self.registry)
         self._execution_count: Dict[str, int] = {}
         self.process_metrics = AgentProcessMetrics()
@@ -518,9 +541,9 @@ class ToolSelector:
     # ==================== 注册 ====================
 
     def register_tool(self, name: str, func: Callable,
-                     category: ToolCategory = ToolCategory.REASONING):
+                     category: ToolCategory = ToolCategory.REASONING, *, replace=False):
         """注册工具实现函数"""
-        self.registry.register_function(name, func, category)
+        self.registry.register_function(name, func, category, replace=replace)
 
     # ==================== 选择 ====================
 
@@ -571,6 +594,7 @@ class ToolSelector:
                 tool_name="None",
                 success=False,
                 error="No tool selected (loop detected or task complete)",
+                error_code="NoToolSelected",
             ), inputs, invalid=True)
 
         tool_def = self.registry.get(tool_name)
@@ -579,42 +603,28 @@ class ToolSelector:
                 tool_name=tool_name,
                 success=False,
                 error=f"Tool '{tool_name}' not found in registry",
+                error_code="UnknownTool",
             ), inputs, invalid=True)
 
         # 更新执行计数
-        self._execution_count[tool_name] = self._execution_count.get(tool_name, 0) + 1
-
-        # 执行
-        start_time = time.time()
-        try:
-            if tool_def.func:
-                result = tool_def.func(**inputs)
-                return self._record_result(ToolResult(
-                    tool_name=tool_name,
-                    success=True,
-                    result=result,
-                    latency_ms=(time.time() - start_time) * 1000,
-                    confidence=1.0,
-                ), inputs)
-            else:
-                # 无实现函数（工具定义存在但未注入）
-                return self._record_result(ToolResult(
-                    tool_name=tool_name,
-                    success=False,
-                    error=f"Tool '{tool_name}' registered but no implementation function provided",
-                    should_retry=False,
-                ), inputs, invalid=True)
-        except Exception as e:
-            return self._record_result(ToolResult(
-                tool_name=tool_name,
-                success=False,
-                error=str(e),
-                latency_ms=(time.time() - start_time) * 1000,
-                should_retry=True,
-                fallback_tool=self.router.select_fallback(tool_name, str(e), state)[0],
-            ), inputs)
-
-    # ==================== 工具信息 ====================
+        if tool_def.func is None:
+            return self._record_result(ToolResult(tool_name=tool_name, success=False,
+                error="Tool has no implementation", error_code="NotImplemented"), inputs, invalid=True)
+        schema = tool_def.input_schema
+        if schema.get("type") != "object":
+            schema = callable_schema(tool_def.func, schema)
+        self.runtime.register(ToolSpec(tool_def.name, tool_def.description, schema,
+            tool_def.func, idempotent=tool_def.idempotent,
+            requires_approval=tool_def.requires_approval, scope=tool_def.scope), replace=True)
+        invocation = self.runtime.execute(tool_def.name, inputs, context=state)
+        self._execution_count[tool_def.name] = self._execution_count.get(tool_def.name, 0) + 1
+        result = ToolResult(tool_name=tool_def.name, success=invocation.success,
+            result=invocation.result, error=invocation.error, error_code=invocation.error_code,
+            latency_ms=invocation.latency_ms, should_retry=invocation.should_retry,
+            call_id=invocation.call_id)
+        if invocation.should_retry:
+            result.fallback_tool = self.router.select_fallback(tool_def.name, result.error or "", state)[0]
+        return self._record_result(result, inputs, invalid=invocation.error_code == "InvalidArguments")
 
     def list_tools(self, category: Optional[ToolCategory] = None) -> List[str]:
         """列出所有工具"""

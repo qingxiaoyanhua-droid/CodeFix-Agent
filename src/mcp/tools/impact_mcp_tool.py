@@ -47,7 +47,7 @@ def mcp_analyze_impact(
             # 输出：⚠️ 下游影响警告：\n- 该函数被 3 个调用者依赖\n- 高风险调用者：...
     """
     try:
-        from tools.impact_analyzer import ImpactAnalyzer
+        from ...tools.impact_analyzer import ImpactAnalyzer
 
         analyzer = ImpactAnalyzer(repo_path)
         report = analyzer.analyze_impact(function_name, file_path)
@@ -113,7 +113,7 @@ def mcp_estimate_side_effects(
         }
     """
     try:
-        from tools.impact_analyzer import ImpactAnalyzer
+        from ...tools.impact_analyzer import ImpactAnalyzer
 
         analyzer = ImpactAnalyzer(repo_path)
         result = analyzer.estimate_side_effects(function_name)
@@ -155,7 +155,7 @@ def mcp_get_call_chain_depth(
         }
     """
     try:
-        from tools.impact_analyzer import ImpactAnalyzer
+        from ...tools.impact_analyzer import ImpactAnalyzer
 
         analyzer = ImpactAnalyzer(repo_path)
         depth = analyzer.get_call_chain_depth(function_name)

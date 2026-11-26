@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """
-ShellSandbox: Isolated code execution sandbox.
+ShellSandbox: resource-limited code execution helper.
+
+This is not an OS security boundary for hostile code. Use a container or VM
+with filesystem and network isolation for untrusted workloads.
 
 Security model (inspired by Claude Code's 7-layer safety):
   Layer 1: Whitelist of allowed languages
@@ -17,6 +20,8 @@ Usage:
     result = sandbox.run(code="print('hello')", language="python")
 """
 
+from __future__ import annotations
+
 import os
 import re
 import sys
@@ -26,9 +31,78 @@ import shutil
 import tempfile
 import subprocess
 import hashlib
+import signal
+import threading
 from dataclasses import dataclass, field
 from typing import List, Optional, Literal
 from pathlib import Path
+
+
+if os.name == "nt":
+    import ctypes
+    from ctypes import wintypes
+
+    class _JobLimits(ctypes.Structure):
+        _fields_ = [("PerProcessUserTimeLimit", ctypes.c_int64),
+                    ("PerJobUserTimeLimit", ctypes.c_int64),
+                    ("LimitFlags", wintypes.DWORD),
+                    ("MinimumWorkingSetSize", ctypes.c_size_t),
+                    ("MaximumWorkingSetSize", ctypes.c_size_t),
+                    ("ActiveProcessLimit", wintypes.DWORD),
+                    ("Affinity", ctypes.c_size_t),
+                    ("PriorityClass", wintypes.DWORD),
+                    ("SchedulingClass", wintypes.DWORD)]
+
+    class _IoCounters(ctypes.Structure):
+        _fields_ = [(name, ctypes.c_uint64) for name in (
+            "ReadOperationCount", "WriteOperationCount", "OtherOperationCount",
+            "ReadTransferCount", "WriteTransferCount", "OtherTransferCount")]
+
+    class _ExtendedJobLimits(ctypes.Structure):
+        _fields_ = [("BasicLimitInformation", _JobLimits),
+                    ("IoInfo", _IoCounters),
+                    ("ProcessMemoryLimit", ctypes.c_size_t),
+                    ("JobMemoryLimit", ctypes.c_size_t),
+                    ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                    ("PeakJobMemoryUsed", ctypes.c_size_t)]
+
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+    _kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+    _kernel32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int,
+                                                  ctypes.c_void_p, wintypes.DWORD]
+    _kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    _kernel32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+
+    class _WindowsJob:
+        def __init__(self, max_memory_mb: int):
+            self.handle = _kernel32.CreateJobObjectW(None, None)
+            if not self.handle:
+                raise OSError(ctypes.get_last_error(), "CreateJobObjectW failed")
+            limits = _ExtendedJobLimits()
+            limits.BasicLimitInformation.LimitFlags = 0x2000 | 0x8 | 0x200
+            limits.BasicLimitInformation.ActiveProcessLimit = 32
+            limits.JobMemoryLimit = max_memory_mb * 1024 * 1024
+            if not _kernel32.SetInformationJobObject(
+                self.handle, 9, ctypes.byref(limits), ctypes.sizeof(limits)
+            ):
+                error = ctypes.get_last_error()
+                self.close()
+                raise OSError(error, "SetInformationJobObject failed")
+
+        def assign(self, proc):
+            if not _kernel32.AssignProcessToJobObject(self.handle, proc._handle):
+                raise OSError(ctypes.get_last_error(), "AssignProcessToJobObject failed")
+
+        def terminate(self):
+            _kernel32.TerminateJobObject(self.handle, 1)
+
+        def close(self):
+            if self.handle:
+                _kernel32.CloseHandle(self.handle)
+                self.handle = None
 
 # ==================== Danger Patterns ====================
 
@@ -75,8 +149,8 @@ _PYTHON_DANGEROUS_BUILTINS = [
 ]
 
 _LANG_COMMANDS: dict[str, list[str]] = {
-    "python":  ["python3", "-u", "{filepath}"],
-    "python3": ["python3", "-u", "{filepath}"],
+    "python":  [sys.executable, "-u", "{filepath}"],
+    "python3": [sys.executable, "-u", "{filepath}"],
     "node":    ["node", "{filepath}"],
     "nodejs":  ["node", "{filepath}"],
     "c":       ["gcc", "-x", "c", "-o", "{binary}", "{filepath}", "2>&1"],
@@ -121,7 +195,7 @@ class SandboxResult:
 
 class ShellSandbox:
     """
-    Isolated code execution sandbox using subprocess + temp directory.
+    Resource-limited code execution using subprocess + temp directory.
 
     Security layers:
       1. Language whitelist
@@ -147,6 +221,8 @@ class ShellSandbox:
         self.timeout = timeout
         self.max_output_chars = max_output_chars
         self.max_memory_mb = max_memory_mb
+        if timeout <= 0 or max_output_chars < 0 or max_memory_mb <= 0:
+            raise ValueError("timeout and max_memory_mb must be positive; max_output_chars cannot be negative")
 
         self.allowed_languages = allowed_languages or [
             "python", "python3", "node", "c", "cpp", "javascript"
@@ -293,105 +369,85 @@ class ShellSandbox:
         filepath: Optional[str] = None,
     ) -> SandboxResult:
         """Execute command in subprocess with resource limits."""
-        stderr_lines: List[str] = []
+        proc = None
+        job = None
+        streams = {"stdout": bytearray(), "stderr": bytearray()}
+        output_lock = threading.Lock()
+        output_limit = threading.Event()
+        output_bytes = 0
+        limit_bytes = self.max_output_chars
+
+        def drain(pipe, name):
+            nonlocal output_bytes
+            try:
+                while True:
+                    chunk = os.read(pipe.fileno(), 4096)
+                    if not chunk:
+                        break
+                    with output_lock:
+                        remaining = max(0, limit_bytes - output_bytes)
+                        streams[name].extend(chunk[:remaining])
+                        output_bytes += len(chunk)
+                        if output_bytes > limit_bytes:
+                            output_limit.set()
+            except OSError:
+                pass
+
+        def stop_tree():
+            if job is not None:
+                job.terminate()
+            elif proc is not None and os.name != "nt":
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+
+        def unix_limits():
+            import resource
+            memory_bytes = self.max_memory_mb * 1024 * 1024
+            resource.setrlimit(resource.RLIMIT_AS, (memory_bytes, memory_bytes))
+            resource.setrlimit(resource.RLIMIT_FSIZE, (8 * 1024 * 1024, 8 * 1024 * 1024))
+            resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 
         try:
+            if os.name == "nt":
+                job = _WindowsJob(self.max_memory_mb)
             proc = subprocess.Popen(
                 cmd,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 cwd=self.work_dir,
                 env=self._make_clean_env(),
-                text=True,
-                errors="replace",
+                start_new_session=os.name != "nt",
+                preexec_fn=unix_limits if os.name != "nt" else None,
             )
+            if job is not None:
+                job.assign(proc)
+            readers = [threading.Thread(target=drain, args=(pipe, name), daemon=True)
+                       for name, pipe in (("stdout", proc.stdout), ("stderr", proc.stderr))]
+            for reader in readers:
+                reader.start()
 
-            # Unix: use select for non-blocking reads
-            # Windows: fall back to communicate() with timeout loop
-            if sys.platform != "win32":
-                stdout_chunks: List[str] = []
-                stderr_chunks: List[str] = []
-                total_chars = 0
-
-                while True:
-                    elapsed = time.perf_counter() - t0
-                    if elapsed >= self.timeout:
-                        proc.kill()
-                        try:
-                            proc.wait(timeout=2)
-                        except subprocess.TimeoutExpired:
-                            pass
-                        stderr_lines.append(f"[TIMEOUT] Execution exceeded {self.timeout}s limit")
-                        break
-
-                    reads, _, _ = select.select([proc.stdout, proc.stderr], [], [], 0.1)
-
-                    if proc.stdout in reads:
-                        chunk = proc.stdout.read(4096)
-                        if not chunk:
-                            break
-                        if total_chars + len(chunk) <= self.max_output_chars:
-                            stdout_chunks.append(chunk)
-                            total_chars += len(chunk)
-                        else:
-                            remaining = self.max_output_chars - total_chars
-                            if remaining > 0:
-                                stdout_chunks.append(chunk[:remaining])
-                            stdout_chunks.append(f"\n[OUTPUT TRUNCATED at {self.max_output_chars} chars]")
-                            total_chars = self.max_output_chars + 1
-                            try:
-                                proc.stdout.read()
-                            except Exception:
-                                pass
-
-                    if proc.stderr in reads:
-                        chunk = proc.stderr.read(4096)
-                        if chunk:
-                            stderr_chunks.append(chunk)
-
-                    if proc.poll() is not None:
-                        remaining_stderr = proc.stderr.read()
-                        if remaining_stderr:
-                            stderr_chunks.append(remaining_stderr)
-                        break
-
-                stdout = "".join(stdout_chunks)
-                stderr = "".join(stderr_chunks)
-            else:
-                # Windows: polling communicate() with timeout
-                stdout, stderr = "", ""
-                start = time.perf_counter()
-                while proc.poll() is None:
-                    elapsed = time.perf_counter() - t0
-                    if elapsed >= self.timeout:
-                        proc.kill()
-                        try:
-                            proc.wait(timeout=2)
-                        except subprocess.TimeoutExpired:
-                            pass
-                        stderr_lines.append(f"[TIMEOUT] Execution exceeded {self.timeout}s limit")
-                        break
-                    time.sleep(0.05)
-
-                # Final communicate
-                try:
-                    stdout_raw, stderr_raw = proc.communicate(timeout=1)
-                    stdout = stdout_raw or ""
-                    stderr = stderr_raw or ""
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    stdout, stderr = proc.communicate()
-
+            error = None
+            while proc.poll() is None:
+                if output_limit.is_set():
+                    error = "OutputLimitExceeded"
+                    break
+                if time.perf_counter() - t0 >= self.timeout:
+                    error = "Timeout"
+                    break
+                time.sleep(0.02)
+            stop_tree()
+            proc.wait(timeout=2)
+            for reader in readers:
+                reader.join(timeout=1)
+            if output_limit.is_set() and error is None:
+                error = "OutputLimitExceeded"
+            stdout = streams["stdout"].decode("utf-8", errors="replace")[:self.max_output_chars]
+            stderr = streams["stderr"].decode("utf-8", errors="replace")[:self.max_output_chars]
+            if error:
+                stderr = (stderr + f"\n[{error}] Resource limit exceeded").strip()
             exit_code = proc.returncode if proc.returncode is not None else -1
-
-            if proc.returncode is None:
-                proc.kill()
-                try:
-                    proc.wait(timeout=2)
-                except subprocess.TimeoutExpired:
-                    pass
-                stderr_lines.append("[KILLED] Process was forcefully terminated")
-
         except FileNotFoundError as e:
             return SandboxResult(
                 success=False,
@@ -412,12 +468,24 @@ class ShellSandbox:
                 language=lang,
                 error="ExecutionError",
             )
+        finally:
+            if proc is not None:
+                stop_tree()
+                if proc.poll() is None:
+                    proc.kill()
+                    try:
+                        proc.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        pass
+                if proc.stdout:
+                    proc.stdout.close()
+                if proc.stderr:
+                    proc.stderr.close()
+            if job is not None:
+                job.close()
 
         duration_ms = (time.perf_counter() - t0) * 1000
-        success = exit_code == 0 and not stderr_lines
-
-        if stderr_lines:
-            stderr = (stderr + "\n".join(stderr_lines)).strip()
+        success = exit_code == 0 and error is None
 
         return SandboxResult(
             success=success,
@@ -426,6 +494,7 @@ class ShellSandbox:
             exit_code=exit_code,
             duration_ms=duration_ms,
             language=lang,
+            error=error,
         )
 
     # ---- Security Checks ----
@@ -450,7 +519,9 @@ class ShellSandbox:
         """Create a clean environment for the subprocess."""
         env = {
             "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-            "HOME": os.environ.get("HOME", "/tmp"),
+            "HOME": self.work_dir,
+            "TMP": self.work_dir,
+            "TEMP": self.work_dir,
             "LANG": "en_US.UTF-8",
             "LC_ALL": "en_US.UTF-8",
             # Strip dangerous variables
@@ -460,6 +531,9 @@ class ShellSandbox:
             "DYLD_INSERT_LIBRARIES": "",
             "DYLD_LIBRARY_PATH": "",
         }
+        if os.name == "nt":
+            env["SystemRoot"] = os.environ.get("SystemRoot", r"C:\Windows")
+            env["WINDIR"] = os.environ.get("WINDIR", env["SystemRoot"])
         return env
 
     # ---- Helpers ----

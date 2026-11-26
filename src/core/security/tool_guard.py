@@ -356,9 +356,9 @@ class ToolGuard:
                              "stage": "pre"})
 
         except Exception as exc:
-            # 任何异常都安全降级 — 不允许 GuardCrash 阻塞业务
+            # Checks failing must not silently authorize tool execution.
             logger.warning(f"[ToolGuard] pre_check exception: {exc}")
-            decision.allow = True
+            decision.allow = False
             decision.reason = f"guard_exception:{exc!r}"
 
         return decision
@@ -404,7 +404,7 @@ class ToolGuard:
             decision.allow = True
         except Exception as exc:
             logger.warning(f"[ToolGuard] post_check exception: {exc}")
-            decision.allow = True
+            decision.allow = False
             decision.reason = f"guard_exception:{exc!r}"
         return decision
 

@@ -1348,6 +1348,7 @@ def fix_bug(req: FixRequest, key_info: dict = Depends(rate_check)):
                     model_output=result.fixed_code or "",
                     error_type=_classify_error(result, req.test_cases),
                     attempt_history=build_attempt_history(result),
+                    failure_category=_classify_failure_stage(result),
                 )
             elif state.badcase_flight_loop and success:
                 state.badcase_flight_loop.on_fix_success(
@@ -2197,6 +2198,24 @@ if __name__ == "__main__":
         if not result.success:
             return "wrong_answer"
         return "correct"
+
+    def _classify_failure_stage(result) -> str:
+        """Map a terminal repair failure to one stable evaluation stage."""
+        error = (getattr(result, "error_message", "") or "").lower()
+        fixed_code = getattr(result, "fixed_code", "") or ""
+        if any(token in error for token in ("security", "permission denied", "blocked")):
+            return "security_rejection"
+        if any(token in error for token in ("token budget", "budget exhausted", "max iteration")):
+            return "budget_exhausted"
+        if any(token in error for token in ("syntax", "compile", "indentation")):
+            return "compile_error"
+        if any(token in error for token in ("assert", "test", "wrong answer")):
+            return "test_failure"
+        if any(token in error for token in ("timeout", "dependency", "environment", "network")):
+            return "environment_failure"
+        if not fixed_code:
+            return "generation_error"
+        return "unclassified"
 
     def _build_attempt_history(result) -> str:
         """Backward-compatible wrapper for older local callers."""

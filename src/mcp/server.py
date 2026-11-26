@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import json
 import logging
+from pathlib import Path
+from ..tools.runtime import ToolRuntime, ToolSpec, callable_schema
 from typing import Any, Dict, List, Optional
 
 from .tools.filesystem import (
@@ -36,7 +38,7 @@ logger = logging.getLogger(__name__)
 
 # ==================== 工具注册表 ====================
 
-def get_tool_schemas() -> List[Dict[str, Any]]:
+def _legacy_tool_schemas() -> List[Dict[str, Any]]:
     """返回所有 MCP 工具的 schema，供 MCP Client 发现工具用。"""
     return [
         # --- Filesystem Tools ---
@@ -218,9 +220,9 @@ def get_tool_schemas() -> List[Dict[str, Any]]:
                     "path": {"type": "string", "description": "文件或目录路径"},
                     "commit": {"type": "string", "description": "指定 commit hash，不指定则显示工作区 diff"},
                     "staged": {"type": "boolean", "default": False, "description": "显示已暂存的 diff"}
-                }
-            },
-            "required": ["path"]
+                },
+                "required": ["path"]
+            }
         },
         {
             "name": "get_current_branch",
@@ -286,40 +288,52 @@ TOOL_MAP = {
 }
 
 
-def call_tool(name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
-    """
-    MCP Server 的核心调用入口。
-
-    Args:
-        name: 工具名
-        arguments: 工具参数
-
-    Returns:
-        MCP 格式的调用结果
-    """
-    if name not in TOOL_MAP:
-        return {
-            "success": False,
-            "error": f"Unknown tool: {name}. Available tools: {list(TOOL_MAP.keys())}"
-        }
-
-    try:
-        result = TOOL_MAP[name](**arguments)
-        return result
-    except TypeError as e:
-        return {
-            "success": False,
-            "error": f"Invalid arguments for {name}: {str(e)}"
-        }
-    except Exception as e:
-        logger.exception(f"Error calling tool {name}")
-        return {
-            "success": False,
-            "error": f"Tool error: {str(e)}"
-        }
+from .tools.impact_mcp_tool import (
+    mcp_analyze_impact, mcp_estimate_side_effects, mcp_get_call_chain_depth,
+)
 
 
-# ==================== MCP Server 入口（兼容 MCP SDK） ====================
+def build_runtime():
+    runtime = ToolRuntime()
+    for schema in _legacy_tool_schemas():
+        name = schema["name"]
+        runtime.register(ToolSpec(name, schema["description"], schema["inputSchema"],
+            TOOL_MAP[name], idempotent=True,
+            path_arguments=("path", "repo_path", "root_path", "file_path")))
+    for func in (mcp_analyze_impact, mcp_estimate_side_effects, mcp_get_call_chain_depth):
+        runtime.register(ToolSpec(func.__name__, func.__doc__ or func.__name__,
+            callable_schema(func), func, idempotent=True,
+            path_arguments=("repo_path", "file_path")))
+    return runtime
+
+
+_runtime = build_runtime()
+_workspace_root = str(Path.cwd().resolve())
+
+
+def configure_workspace(root: str):
+    global _workspace_root
+    path = Path(root).resolve(strict=True)
+    if not path.is_dir():
+        raise ValueError("Workspace must be a directory")
+    _workspace_root = str(path)
+
+
+def get_tool_schemas():
+    return _runtime.schemas()
+
+
+def call_tool(name: str, arguments: Dict[str, Any], *, workspace_root=None) -> Dict[str, Any]:
+    # Direct local callers may supply a workspace. Protocol calls always do.
+    outcome = _runtime.execute(name, arguments, workspace_root=workspace_root,
+                               agent_id="mcp-client")
+    if outcome.success:
+        return outcome.result if isinstance(outcome.result, dict) else {
+            "success": True, "result": outcome.result}
+    return {"success": False, "error": outcome.error,
+            "error_code": outcome.error_code, "call_id": outcome.call_id,
+            "should_retry": outcome.should_retry}
+
 
 try:
     from mcp.server import Server
@@ -344,9 +358,10 @@ try:
     @mcp_server.call_tool()
     async def mcp_call_tool(name: str, arguments: dict) -> CallToolResult:
         """MCP SDK 工具调用接口"""
-        result = call_tool(name, arguments)
+        result = call_tool(name, arguments, workspace_root=_workspace_root)
         return CallToolResult(
-            content=[{"type": "text", "text": json.dumps(result, ensure_ascii=False, indent=2)}]
+            content=[{"type": "text", "text": json.dumps(result, ensure_ascii=False, indent=2)}],
+            isError=result.get("success") is False
         )
 
     MCP_SDK_AVAILABLE = True

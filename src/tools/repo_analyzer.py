@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import os
+import ast
 import re
 import json
 import logging
@@ -263,12 +264,12 @@ class _FunctionVisitor:
     def _collect_calls(self, node) -> List[str]:
         """收集函数体中的函数调用"""
         calls = []
-        for child in node.walk() if hasattr(node, "walk") else []:
-            if isinstance(child, __import__("ast").Call):
+        for child in ast.walk(node):
+            if isinstance(child, ast.Call):
                 fn = child.func
-                if isinstance(fn, __import__("ast").Name):
+                if isinstance(fn, ast.Name):
                     calls.append(fn.id)
-                elif isinstance(fn, __import__("ast").Attribute):
+                elif isinstance(fn, ast.Attribute):
                     calls.append(fn.attr)
         return list(set(calls))  # 去重
 
@@ -338,7 +339,7 @@ class RepoAnalyzer:
 
         # 构建模块列表
         modules = sorted(set(
-            f.module.split(".")[0] if "." in f.module else f.module
+            Path(f.file_path).with_suffix("").parts[0]
             for f in all_funcs.values()
         ))
 

@@ -329,7 +329,7 @@ class ImpactAnalyzer:
             return
 
         try:
-            from tools.repo_analyzer import RepoAnalyzer
+            from .repo_analyzer import RepoAnalyzer
 
             self.repo_analyzer = RepoAnalyzer(str(self.repo_path))
             self.repo_analyzer.analyze()

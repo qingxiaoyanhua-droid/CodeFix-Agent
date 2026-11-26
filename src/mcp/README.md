@@ -1,5 +1,10 @@
 # MCP Integration Guide
 
+最新运行方式、工具执行策略、验证命令与边界见 [工具执行与 MCP 接入](../../docs/tool-runtime.md)。
+stdio 使用官方 SDK，不再提供缺少初始化流程的简易协议降级；使用 `--workspace-root`
+指定允许访问的仓库目录。新增 `mcp_analyze_impact`、`mcp_estimate_side_effects`、
+`mcp_get_call_chain_depth` 三个影响分析工具。
+
 ## Overview
 
 This directory contains MCP (Model Context Protocol) server tools that expose CodeFix-Agent's filesystem and Git capabilities to external systems (Cursor AI, Claude Desktop, custom MCP Clients).

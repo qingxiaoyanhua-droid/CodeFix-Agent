@@ -61,6 +61,18 @@ class AgentEnhancementTests(unittest.TestCase):
             self.assertEqual(len(json.loads(benchmark_path.read_text(encoding="utf-8"))), 1)
             self.assertEqual(triggers, [str(benchmark_path)])
 
+            registry.mark_fixed_by_code("def add(a, b): return a - b")
+            loop.on_failure(
+                buggy_code="def add(a, b): return a - b",
+                bug_description="add regressed after prompt change",
+                model_output="def add(a, b): return a - b",
+                error_type="wrong_answer",
+                failure_category="generation_error",
+            )
+            stats = registry.stats()
+            self.assertEqual(stats["recurred_fixed_cases"], 1)
+            self.assertEqual(stats["fixed_badcase_recurrence_rate"], 1.0)
+
     def test_repo_search_and_progressive_context(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -1657,7 +1657,12 @@ class MultiAgentOrchestrator:
             tool = self.tool_registry.get("callgraph_trace")
             if tool is None:
                 return
-            trace_result = tool.execute(func_name=func_name, max_depth=3)
+            invocation = self.tool_registry.execute(
+                "callgraph_trace", {"func_name": func_name, "max_depth": 3})
+            if not invocation.success:
+                logger.debug("callgraph_trace failed: %s", invocation.error)
+                return
+            trace_result = invocation.result
             suggestion = trace_result.get("suggestion") or ""
             if suggestion:
                 context.reviewer_output["callgraph_suggestion"] = suggestion

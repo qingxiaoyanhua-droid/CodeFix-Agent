@@ -23,6 +23,7 @@ from __future__ import annotations
 import os
 from typing import Optional, Dict, Any, List
 from dataclasses import dataclass
+from .runtime import ToolRuntime, ToolSpec
 
 
 # ==================== Tool Schema ====================
@@ -95,7 +96,7 @@ class ASTLocateTool(BaseTool):
         language: str = "python",
     ) -> Dict[str, Any]:
         """调用 ASTCodeProcessor.find_function_by_name"""
-        from ast_code_processor import ASTCodeProcessor
+        from .ast_code_processor import ASTCodeProcessor
         proc = ASTCodeProcessor(language)
         result = proc.find_function_by_name(code, target)
         if result:
@@ -151,7 +152,7 @@ class ASTReplaceTool(BaseTool):
         language: str = "python",
     ) -> Dict[str, Any]:
         """调用 ASTCodeProcessor.replace_function_safe"""
-        from ast_code_processor import ASTCodeProcessor
+        from .ast_code_processor import ASTCodeProcessor
         proc = ASTCodeProcessor(language)
         result = proc.replace_function_safe(original_code, function_name, new_code)
         if result:
@@ -211,7 +212,7 @@ class CallGraphTraceTool(BaseTool):
         repo_path: str = ".",
     ) -> Dict[str, Any]:
         """调用 CallGraphTracer.trace_back / suggest_fix_target"""
-        from ast_code_processor import CallGraphTracer
+        from .ast_code_processor import CallGraphTracer
         tracer = CallGraphTracer(repo_path)
 
         # 只在 repo_path 下有 .py 文件时才构建索引（避免空目录开销）
@@ -243,7 +244,8 @@ class ToolRegistry:
       - 提供 risk-aware 查询（get_high_risk_tools）供 HITL 使用
     """
 
-    def __init__(self):
+    def __init__(self, guard=None):
+        self.runtime = ToolRuntime(guard)
         self._tools: Dict[str, BaseTool] = {}
         self._register_default_tools()
 
@@ -253,9 +255,17 @@ class ToolRegistry:
         self.register(ASTReplaceTool())
         self.register(CallGraphTraceTool())
 
-    def register(self, tool: BaseTool):
+    def register(self, tool: BaseTool, *, replace=False):
         """注册一个工具（同名覆盖）"""
-        self._tools[tool.schema.name] = tool
+        schema = tool.schema
+        self.runtime.register(ToolSpec(schema.name, schema.description,
+            schema.input_schema, tool.execute, read_only=schema.is_read_only,
+            requires_approval=not schema.is_read_only,
+            path_arguments=("repo_path",)), replace=replace)
+        self._tools[schema.name] = tool
+
+    def execute(self, name: str, arguments: dict, **context):
+        return self.runtime.execute(name, arguments, **context)
 
     def get(self, name: str) -> Optional[BaseTool]:
         """按名称获取工具"""
